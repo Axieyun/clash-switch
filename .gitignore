@@ -1,0 +1,21 @@
+# Backups created by the script
+*.bak
+*.bak-*
+*.bak.*
+
+# Temp / test artifacts
+*.tmp
+*.log
+.temp/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Local overrides (never commit personal paths)
+local/
+*.local.ps1
