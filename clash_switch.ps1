@@ -1,4 +1,4 @@
-# Clash Plus 一键切换（全局 TUN / 本地直连）
+﻿# Clash Plus 一键切换（全局 TUN / 本地直连）
 #
 # 分发版：零依赖、自动探测路径，可直接给别人用。
 #
@@ -29,7 +29,8 @@ param(
   [switch]$LangHttpOnly,
   [string]$Lang,
   [switch]$NoRestart,
-  [string]$ClashExe
+  [string]$ClashExe,
+  [string]$ManualCountry
 )
 
 $ErrorActionPreference = 'Continue'
@@ -351,32 +352,161 @@ function Test-Elevated {
   return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Get-ExitInfo {
-  $ip = $null
-  foreach ($url in @('https://api.ipify.org', 'https://ifconfig.me/ip', 'https://icanhazip.com')) {
-    try {
-      $ip = (Invoke-WebRequest $url -TimeoutSec 8 -UseBasicParsing -ErrorAction Stop).Content.Trim()
-      if ($ip -match '^\d+\.\d+\.\d+\.\d+$') { break }
-      $ip = $null
-    } catch { continue }
-  }
-  if (-not $ip) { return @{ Ok = $false; Reason = '取不到出口 IP（代理可能没开）' } }
+# 用稳健的方式替换 Get-ExitInfo
+# 关键改进：
+#   1. 增加 5 个 IP 源 + 5 个地理源（避免单一源限流）
+#   2. 用属性存在性检查代替直接访问（StrictMode 安全）
+#   3. 失败时返回详细原因，而不是笼统的"取不到"
+#   4. 支持手动指定（-ManualIp / -ManualCountry）
 
-  foreach ($url in @("https://ipinfo.io/$ip/json", "https://ipwho.is/$ip")) {
+function Get-PropSafe {
+  param($Obj, [string]$Name)
+  if ($null -eq $Obj) { return $null }
+  try {
+    $p = $Obj.PSObject.Properties[$Name]
+    if ($p) { return $p.Value }
+  } catch { }
+  return $null
+}
+
+function Get-ExitInfo {
+  param(
+    [string]$ManualIp,
+    [string]$ManualCountry
+  )
+
+  $ip = $ManualIp
+  $ipErrors = @()
+
+  # ---- 1. 取出口 IP ----
+  if (-not $ip) {
+    $ipSources = @(
+      @{ Name = 'ipify';      Url = 'https://api.ipify.org' },
+      @{ Name = 'ifconfig.me'; Url = 'https://ifconfig.me/ip' },
+      @{ Name = 'icanhazip';  Url = 'https://icanhazip.com' },
+      @{ Name = 'ip.sb';      Url = 'https://api.ip.sb/ip' },
+      @{ Name = 'ipinfo';     Url = 'https://ipinfo.io/ip' },
+      @{ Name = 'cloudflare'; Url = 'https://1.1.1.1/cdn-cgi/trace' },
+      @{ Name = 'aws';        Url = 'https://checkip.amazonaws.com' }
+    )
+    foreach ($src in $ipSources) {
+      try {
+        $raw = (Invoke-WebRequest $src.Url -TimeoutSec 6 -UseBasicParsing -ErrorAction Stop).Content.Trim()
+        if ($src.Name -eq 'cloudflare') {
+          $m = [regex]::Match($raw, '(?m)^ip=(\d+\.\d+\.\d+\.\d+)$')
+          if ($m.Success) { $raw = $m.Groups[1].Value }
+        }
+        if ($raw -match '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$') {
+          $ip = $raw
+          break
+        }
+        $ipErrors += ($src.Name + ': 格式不符')
+      } catch {
+        $ipErrors += ($src.Name + ': ' + $_.Exception.Message.Substring(0, [Math]::Min(40, $_.Exception.Message.Length)))
+      }
+    }
+  }
+
+  if (-not $ip) {
+    return @{
+      Ok = $false
+      Reason = '取不到出口 IP'
+      Detail = ($ipErrors -join ' | ')
+      Hint = '代理没开？或者所有 IP 源都被墙了。试试 -ManualIp 手动指定'
+    }
+  }
+
+  # ---- 2. 查地理位置 ----
+  if ($ManualCountry) {
+    # 手动指定了国家，时区从国家推断
+    return @{
+      Ok = $true
+      Ip = $ip
+      Country = $ManualCountry
+      City = '?'
+      Timezone = $null
+      Source = 'manual'
+    }
+  }
+
+  $geoSources = @(
+    @{ Name = 'ipwho.is';   Url = "https://ipwho.is/$ip" },
+    @{ Name = 'freeipapi';  Url = "https://freeipapi.com/api/json/$ip" },
+    @{ Name = 'ipapi.co';   Url = "https://ipapi.co/$ip/json/" },
+    @{ Name = 'ip-api';     Url = "http://ip-api.com/json/${ip}?fields=status,country,countryCode,city,timezone" },
+    @{ Name = 'ipinfo.io';  Url = "https://ipinfo.io/$ip/json" },
+    @{ Name = 'geojs';      Url = "https://get.geojs.io/v1/ip/geo/$ip.json" }
+  )
+  $geoErrors = @()
+
+  foreach ($src in $geoSources) {
     try {
-      $r = Invoke-RestMethod $url -TimeoutSec 8 -ErrorAction Stop
-      $tz = if ($r.timezone -is [string]) { $r.timezone } elseif ($r.timezone.id) { $r.timezone.id } else { $null }
-      $cc = if ($r.country_code) { $r.country_code } elseif ($r.country) { $r.country } else { $null }
+      $r = Invoke-RestMethod $src.Url -TimeoutSec 6 -ErrorAction Stop
+
+      # 时区：兼容 string / object.id / timeZone 三种格式
+      $tz = $null
+      $rawTz = Get-PropSafe $r 'timezone'
+      if ($rawTz -is [string]) { $tz = $rawTz }
+      elseif ($null -ne $rawTz) {
+        $tzId = Get-PropSafe $rawTz 'id'
+        if ($tzId) { $tz = $tzId }
+      }
+      if (-not $tz) {
+        $alt = Get-PropSafe $r 'timeZone'
+        if ($alt -is [string]) { $tz = $alt }
+      }
+
+      # 国家代码
+      $cc = Get-PropSafe $r 'country_code'
+      if (-not $cc) { $cc = Get-PropSafe $r 'countryCode' }
+      if (-not $cc) { $cc = Get-PropSafe $r 'country_iso' }
+      if (-not $cc) {
+        $countryName = Get-PropSafe $r 'country'
+        if ($countryName -is [string] -and $countryName.Length -eq 2) { $cc = $countryName }
+      }
+
+      # 城市
+      $city = Get-PropSafe $r 'city'
+      if (-not $city) { $city = Get-PropSafe $r 'region' }
+      if (-not $city) { $city = Get-PropSafe $r 'region_name' }
+
+      # status 检查（ip-api 用 status=success/fail）
+      $status = Get-PropSafe $r 'status'
+      if ($status -and $status -ne 'success') {
+        $geoErrors += ($src.Name + ': status=' + $status)
+        continue
+      }
+
       if ($tz -or $cc) {
         return @{
-          Ok = $true; Ip = $ip; Timezone = $tz; Country = $cc
-          City = $(if ($r.city) { $r.city } else { '?' })
+          Ok = $true
+          Ip = $ip
+          Timezone = $tz
+          Country = $cc
+          City = $(if ($city) { $city } else { '?' })
+          Source = $src.Name
         }
       }
-    } catch { continue }
+      $geoErrors += ($src.Name + ': 无可用字段')
+    } catch {
+      $msg = $_.Exception.Message
+      if ($msg -match '429') {
+        $geoErrors += ($src.Name + ': 429 限流')
+      } else {
+        $geoErrors += ($src.Name + ': ' + $msg.Substring(0, [Math]::Min(40, $msg.Length)))
+      }
+    }
   }
-  return @{ Ok = $false; Ip = $ip; Reason = '所有 IP 信息源都失败' }
+
+  return @{
+    Ok = $false
+    Ip = $ip
+    Reason = '取到 IP 但查不到地理位置'
+    Detail = ($geoErrors -join ' | ')
+    Hint = '用 -ManualCountry JP 手动指定国家代码'
+  }
 }
+
 
 function Set-SystemTimezone($iana) {
   if (-not $iana) { Warn '没有时区信息，跳过'; return $false }
@@ -804,18 +934,73 @@ Line
 Write-Host '  [1/5] 探测代理出口'
 $exitInfo = $null
 $needExit = ($Mode -eq 'proxy') -and (-not $NoTimezone -or -not $NoLang)
+$needExit = ($Mode -eq 'proxy') -and (-not $NoTimezone -or -not $NoLang)
 if ($needExit) {
   $clashAlive = Get-Process -Name 'MyClashCore', 'clash-verge', 'Clash for Windows', 'mihomo' -ErrorAction SilentlyContinue
   if (-not $clashAlive) {
-    Warn 'Clash 没在运行，取不到出口信息'
-    Dim '先手动启动 Clash（并打开 TUN），再重跑'
-    Dim '或用 -NoTimezone -NoLang 跳过这两步'
+    Warn 'Clash 没在运行'
+    Dim '先手动启动 Clash（并打开 TUN），再重跑本脚本'
+    Dim '或用 -NoTimezone -NoLang 跳过时区和语言这两步'
+    Write-Host ''
+    Head '选择下一步'
+    Write-Host '  a) 我现在去启动 Clash，然后重跑'
+    Write-Host '  b) 跳过时区和语言，只改 DNS/TUN（加 -NoTimezone -NoLang）'
+    Write-Host '  c) 手动指定国家代码（加 -ManualCountry JP）'
+    Write-Host ''
+    exit 2
+  }
+
+  $exitInfo = Get-ExitInfo -ManualCountry $ManualCountry
+  if ($exitInfo.Ok) {
+    Dim ("出口: " + $exitInfo.Ip + "  " + $exitInfo.Country + " " + $exitInfo.City + "  " + $(if ($exitInfo.Timezone) { $exitInfo.Timezone } else { '(时区未知)' }) + "  [" + $exitInfo.Source + "]")
   } else {
-    $exitInfo = Get-ExitInfo
-    if ($exitInfo.Ok) {
-      Dim ("出口: " + $exitInfo.Ip + "  " + $exitInfo.Country + " " + $exitInfo.City + "  " + $exitInfo.Timezone)
-    } else {
-      Warn ('取不到出口信息: ' + $exitInfo.Reason)
+    # 关键：失败时明确停下，不要静默继续
+    Write-Host ''
+    Warn ('探测出口失败: ' + $exitInfo.Reason)
+    if ($exitInfo.Ip) { Dim ('已知出口 IP: ' + $exitInfo.Ip) }
+    if ($exitInfo.Detail) { Dim ('详情: ' + $exitInfo.Detail) }
+    if ($exitInfo.Hint) { Dim ('建议: ' + $exitInfo.Hint) }
+    Write-Host ''
+    Head '选择下一步'
+    Write-Host '  1) 重试（网络可能只是抖了一下）'
+    Write-Host '  2) 跳过时区和语言，只改 DNS/TUN'
+    Write-Host '     命令：clash_switch.ps1 -Mode proxy -NoTimezone -NoLang'
+    Write-Host '  3) 手动指定国家，例如日本：'
+    Write-Host '     命令：clash_switch.ps1 -Mode proxy -ManualCountry JP'
+    Write-Host '  4) 退出'
+    Write-Host ''
+    $answer = Read-Host '  选择 (1/2/3/4)'
+    switch ($answer) {
+      '1' {
+        Write-Host ''
+        Dim '重试中…'
+        $exitInfo = Get-ExitInfo -ManualCountry $ManualCountry
+        if ($exitInfo.Ok) {
+          Dim ("出口: " + $exitInfo.Ip + "  " + $exitInfo.Country + " " + $exitInfo.City + "  " + $exitInfo.Timezone)
+        } else {
+          Bad '重试仍失败，退出'
+          exit 2
+        }
+      }
+      '3' {
+        $cc = Read-Host '  输入两位国家代码（如 JP / US / DE / KR）'
+        $exitInfo = Get-ExitInfo -ManualCountry $cc.ToUpper()
+        if ($exitInfo.Ok) {
+          Dim ("出口: " + $exitInfo.Ip + "  国家: " + $exitInfo.Country + "（时区需手动确认）")
+        } else {
+          Bad '仍失败，退出'
+          exit 2
+        }
+      }
+      '2' {
+        Dim '继续，但跳过时区和语言'
+        $NoTimezone = $true
+        $NoLang = $true
+      }
+      default {
+        Dim '已退出'
+        exit 0
+      }
     }
   }
 } else {

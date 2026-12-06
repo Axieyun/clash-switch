@@ -283,6 +283,30 @@ Chrome's UI language may override it — use mode `[4]` (`-LangHttpOnly`) to onl
 
 That's standard behavior for most Clash clients. Click "TUN Mode" manually.
 
+### "Can't detect exit IP" and the script keeps looping
+
+The script queries up to 7 IP sources and 6 geolocation sources. All of them are
+free public APIs, and they rate-limit (HTTP 429) when queried too often.
+
+When every source fails, the script now **stops and asks you what to do** instead
+of silently continuing:
+
+```
+  [1]  Retry (the network may have just hiccuped)
+  [2]  Skip timezone and language, only fix DNS/TUN
+         clash_switch.ps1 -Mode proxy -NoTimezone -NoLang
+  [3]  Specify the country manually, e.g. Japan:
+         clash_switch.ps1 -Mode proxy -ManualCountry JP
+  [4]  Exit
+```
+
+`-ManualCountry` takes a two-letter ISO code (`JP`, `KR`, `US`, `DE`, `GB`, ...).
+The timezone still needs a valid lookup, but the language mapping and country
+display work immediately.
+
+If you only want the DNS fix and don't care about timezone/language, use
+`-NoTimezone -NoLang` — that path needs no network lookups at all.
+
 ## Files
 
 | File | Purpose |

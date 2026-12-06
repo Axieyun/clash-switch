@@ -287,6 +287,28 @@ Get-TimeZone | Select Id, BaseUtcOffset
 
 多数 Clash 客户端都是这个行为，需要手动点「TUN 模式」。
 
+### Q: 提示「取不到出口 IP」然后一直循环
+
+脚本会依次查询最多 7 个 IP 源和 6 个地理源，都是免费公共 API，查太频繁会返回
+429 限流。
+
+所有源都失败时，脚本现在会**停下来问你怎么办**，而不是静默继续：
+
+```
+  [1]  重试（网络可能只是抖了一下）
+  [2]  跳过时区和语言，只改 DNS/TUN
+         命令：clash_switch.ps1 -Mode proxy -NoTimezone -NoLang
+  [3]  手动指定国家，例如日本：
+         命令：clash_switch.ps1 -Mode proxy -ManualCountry JP
+  [4]  退出
+```
+
+`-ManualCountry` 接受两位 ISO 国家代码（`JP` `KR` `US` `DE` `GB` ...）。
+时区仍需要一次有效查询，但语言映射和国家显示会立刻生效。
+
+如果只想要 DNS 修复、不在乎时区和语言，直接用 `-NoTimezone -NoLang` —— 
+这条路径完全不需要网络查询。
+
 ---
 
 ## 文件说明
