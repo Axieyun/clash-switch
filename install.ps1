@@ -25,7 +25,7 @@ $Files = @(
   'menu_text.ps1',
   'start.cmd',
   'README.md',
-  'README.zh-CN.md',
+  'README.en.md',
   'LICENSE'
 )
 

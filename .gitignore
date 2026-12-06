@@ -1,21 +1,28 @@
-# Backups created by the script
+﻿# 编译产物
+dist/
+obj/
+bin/
+*.pdb
+*.exe
+
+# 自检输出
+selftest.txt
+ClashSwitch-selftest.txt
+
+# 备份文件
 *.bak
 *.bak-*
 *.bak.*
 
-# Temp / test artifacts
+# 临时文件
 *.tmp
 *.log
 .temp/
 
-# Editor / OS
+# 编辑器 / 系统
 .vscode/
 .idea/
 *.swp
 Thumbs.db
 desktop.ini
 .DS_Store
-
-# Local overrides (never commit personal paths)
-local/
-*.local.ps1
