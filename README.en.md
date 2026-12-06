@@ -1,4 +1,4 @@
-# Clash Switch
+﻿# Clash Switch
 
 Fix Clash DNS leaks, and auto-align your system timezone and browser language to wherever your proxy exits.
 
@@ -37,6 +37,18 @@ Download **`ClashSwitch.exe`** from the [latest release](https://github.com/Axie
 > If the app starts without them, it offers to relaunch elevated
 > (the orange button at the bottom right does the same at any time).
 
+**The exit IP can be hidden.** Click the `隐藏` (Hide) button at the right of the
+"Exit IP" row and the address becomes `***.***.***.***`; the button then reads
+`显示` (Show). The choice is remembered in
+`%LOCALAPPDATA%\ClashSwitch\settings.ini`, so it survives restarts.
+
+Hiding masks only the IP address — **country, city and timezone stay visible**,
+so a screenshot or screen share proves the tool picked the right region without
+revealing your proxy server. The log and `--selftest` output are masked too.
+
+> The button labels are in Chinese (`隐藏` / `显示`) even though the rest of the
+> README is English — the UI itself is Chinese-only.
+
 The window has three sections:
 
 ```
@@ -48,7 +60,7 @@ The window has three sections:
 │  TUN stack     gvisor / system / mixed             │
 │  Timezone      current zone + UTC offset           │
 │  Browser lang  Accept-Language + UI locale         │
-│  Exit IP       IP + country + city + timezone      │
+│  Exit IP       IP + country + city + timezone [hide]│
 └────────────────────────────────────────────────────┘
 ┌─ Actions ──────────────────────────────────────────┐
 │  [ Global TUN ]  [ Local direct ]  [Refresh] [Dir] │
@@ -366,6 +378,14 @@ Now it **stops and asks**:
 
 If you only want the DNS fix, use `-NoTimezone -NoLang` — that path needs no network
 lookups at all.
+
+### Can the exit IP be hidden?
+
+Yes. The `隐藏` button masks it as `***.***.***.***` and keeps the country, city
+and timezone. The setting persists, and the log plus self-test output are masked
+to match.
+
+---
 
 ### TUN is on but there's no internet
 

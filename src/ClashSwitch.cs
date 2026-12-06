@@ -289,6 +289,8 @@ namespace ClashSwitch
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             ServicePointManager.DefaultConnectionLimit = 16;
 
+            LoadSettings();
+
             ClashExe = FindClashExe();
             ConfigDir = FindConfigDir();
             if (ConfigDir != null)
@@ -418,6 +420,62 @@ namespace ClashSwitch
                 return pr.IsInRole(WindowsBuiltInRole.Administrator);
             }
             catch { return false; }
+        }
+
+        // =================================================================
+        // 设置持久化（目前只有一项：是否隐藏出口 IP）
+        // =================================================================
+        public static bool HideExitIp;
+
+        static string SettingsPath()
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "ClashSwitch");
+            return Path.Combine(dir, "settings.ini");
+        }
+
+        public static void LoadSettings()
+        {
+            try
+            {
+                var p = SettingsPath();
+                if (!File.Exists(p)) return;
+                foreach (var line in File.ReadAllLines(p, Encoding.UTF8))
+                {
+                    var i = line.IndexOf('=');
+                    if (i <= 0) continue;
+                    var k = line.Substring(0, i).Trim();
+                    var v = line.Substring(i + 1).Trim();
+                    if (k == "hide_exit_ip")
+                        HideExitIp = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                }
+            }
+            catch { }
+        }
+
+        public static void SaveSettings()
+        {
+            try
+            {
+                var p = SettingsPath();
+                var dir = Path.GetDirectoryName(p);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+
+                var sb = new StringBuilder();
+                sb.AppendLine("hide_exit_ip=" + (HideExitIp ? "1" : "0"));
+                File.WriteAllText(p, sb.ToString(), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // 隐藏时保持位数，让人看不出真实网段
+        public static string MaskIp(string ip)
+        {
+            if (string.IsNullOrEmpty(ip)) return "";
+            if (!HideExitIp) return ip;
+            return "***.***.***.***";
         }
 
         // =================================================================
@@ -1416,14 +1474,14 @@ namespace ClashSwitch
                     exitInfo = GetExitInfo(null, opts.ManualCountry);
                     if (exitInfo.Ok)
                     {
-                        log("  出口: " + exitInfo.Ip + "  " + exitInfo.Country + " " + exitInfo.City +
+                        log("  出口: " + MaskIp(exitInfo.Ip) + "  " + exitInfo.Country + " " + exitInfo.City +
                             "  " + (string.IsNullOrEmpty(exitInfo.Timezone) ? "(时区未知)" : exitInfo.Timezone) +
                             "  [" + exitInfo.Source + "]");
                     }
                     else
                     {
                         log("  [!!] 探测失败: " + exitInfo.Reason);
-                        if (!string.IsNullOrEmpty(exitInfo.Ip)) log("       已知 IP: " + exitInfo.Ip);
+                        if (!string.IsNullOrEmpty(exitInfo.Ip)) log("       已知 IP: " + MaskIp(exitInfo.Ip));
                         if (!string.IsNullOrEmpty(exitInfo.Detail)) log("       详情: " + exitInfo.Detail);
                         if (!string.IsNullOrEmpty(exitInfo.Hint)) log("       建议: " + exitInfo.Hint);
                         log("       本次将跳过时区和语言，只改 DNS/TUN");
@@ -1519,6 +1577,9 @@ namespace ClashSwitch
     public class MainForm : Form
     {
         private Label lblClashExe, lblConfigDir, lblTun, lblDns, lblStack, lblTz, lblLang, lblExit;
+        private Button btnToggleExit;
+        private ExitInfo _lastExit;        // 最近一次探测结果（切换显示时不用重查）
+        private string _lastExitError;     // 查询异常时的文本
         private Button btnProxy, btnLocal, btnRefresh, btnOpenConfig, btnTestDns, btnElevate, btnClearLog;
         private CheckBox chkSkipTz, chkSkipLang, chkHttpOnly, chkSkipRestart;
         private TextBox txtManualCountry;
@@ -1534,6 +1595,9 @@ namespace ClashSwitch
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             }
             catch { }
+
+            // 必须在 BuildUI 之前读设置 —— 否则按钮文字会按默认值渲染
+            Core.LoadSettings();
 
             Text = "Clash 一键切换";
             Size = new Size(920, 740);
@@ -1606,9 +1670,33 @@ namespace ClashSwitch
             y += rowH;
 
             grpStatus.Controls.Add(MakeCaption("出口 IP", 12, y));
-            lblExit = MakeValue(valueX, y, 720);
+            lblExit = MakeValue(valueX, y, 600);
             lblExit.ForeColor = Color.FromArgb(120, 220, 160);
             grpStatus.Controls.Add(lblExit);
+
+            // 小按钮：切换出口 IP 的显示 / 隐藏（怕旁人看到）
+            btnToggleExit = new Button
+            {
+                Text = Core.HideExitIp ? "显示" : "隐藏",
+                Location = new Point(742, y - 2),
+                Size = new Size(88, 23),
+                BackColor = Color.FromArgb(52, 52, 58),
+                ForeColor = Color.FromArgb(200, 200, 210),
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Microsoft YaHei UI", 8f),
+                Cursor = Cursors.Hand,
+            };
+            btnToggleExit.FlatAppearance.BorderColor = Color.FromArgb(85, 85, 95);
+            btnToggleExit.Click += (s, e) =>
+            {
+                Core.HideExitIp = !Core.HideExitIp;
+                Core.SaveSettings();
+                btnToggleExit.Text = Core.HideExitIp ? "显示" : "隐藏";
+                RenderExit();
+                AppendLog(Core.HideExitIp ? "出口 IP 已隐藏" : "出口 IP 已显示",
+                    Core.HideExitIp ? Color.FromArgb(230, 200, 120) : Color.FromArgb(150, 150, 165));
+            };
+            grpStatus.Controls.Add(btnToggleExit);
 
             Controls.Add(grpStatus);
 
@@ -1885,6 +1973,40 @@ namespace ClashSwitch
             Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
         }
 
+        // 统一渲染出口 IP 那一行：隐藏时打码，但保留国家/城市/时区，
+        // 这样截图时既有隐私，又能看出工具确实识别对了地区。
+        private void RenderExit()
+        {
+            if (_lastExitError != null)
+            {
+                lblExit.Text = _lastExitError;
+                lblExit.ForeColor = Color.FromArgb(230, 160, 120);
+                return;
+            }
+
+            var r = _lastExit;
+            if (r == null)
+            {
+                lblExit.Text = "查询中…";
+                lblExit.ForeColor = Color.Gray;
+                return;
+            }
+
+            if (r.Ok)
+            {
+                lblExit.Text = Core.MaskIp(r.Ip) + "  " + r.Country + " " + r.City +
+                    "  " + (string.IsNullOrEmpty(r.Timezone) ? "" : r.Timezone) +
+                    "  [" + r.Source + "]";
+                lblExit.ForeColor = Color.FromArgb(120, 220, 160);
+            }
+            else
+            {
+                lblExit.Text = r.Reason +
+                    (string.IsNullOrEmpty(r.Ip) ? "" : "  (" + Core.MaskIp(r.Ip) + ")");
+                lblExit.ForeColor = Color.FromArgb(230, 160, 120);
+            }
+        }
+
         private void RefreshStatus()
         {
             try
@@ -1919,8 +2041,10 @@ namespace ClashSwitch
                 btnElevate.Visible = !Core.IsElevated();
 
                 // 出口 IP 异步查，不阻塞 UI
-                lblExit.Text = "查询中…";
-                lblExit.ForeColor = Color.Gray;
+                _lastExit = null;
+                _lastExitError = null;
+                RenderExit();
+
                 var manual = txtManualCountry.Text.Trim();
                 Task.Run(() =>
                 {
@@ -1929,26 +2053,16 @@ namespace ClashSwitch
                         var r = Core.GetExitInfo(null, string.IsNullOrEmpty(manual) ? null : manual);
                         BeginInvoke(new Action(() =>
                         {
-                            if (r.Ok)
-                            {
-                                lblExit.Text = r.Ip + "  " + r.Country + " " + r.City +
-                                    "  " + (string.IsNullOrEmpty(r.Timezone) ? "" : r.Timezone) +
-                                    "  [" + r.Source + "]";
-                                lblExit.ForeColor = Color.FromArgb(120, 220, 160);
-                            }
-                            else
-                            {
-                                lblExit.Text = r.Reason + (string.IsNullOrEmpty(r.Ip) ? "" : "  (" + r.Ip + ")");
-                                lblExit.ForeColor = Color.FromArgb(230, 160, 120);
-                            }
+                            _lastExit = r;
+                            RenderExit();
                         }));
                     }
                     catch (Exception ex)
                     {
                         BeginInvoke(new Action(() =>
                         {
-                            lblExit.Text = "查询失败: " + ex.Message;
-                            lblExit.ForeColor = Color.FromArgb(230, 160, 120);
+                            _lastExitError = "查询失败: " + ex.Message;
+                            RenderExit();
                         }));
                     }
                 });
@@ -2064,7 +2178,7 @@ namespace ClashSwitch
                 var a = args[0].ToLowerInvariant();
                 if (a == "--version" || a == "-v")
                 {
-                    Console.WriteLine("ClashSwitch 1.1.0");
+                    Console.WriteLine("ClashSwitch 1.1.1");
                     return;
                 }
                 if (a == "--selftest")
@@ -2075,7 +2189,7 @@ namespace ClashSwitch
                 if (a == "--help" || a == "-h" || a == "-?" || a == "/?")
                 {
                     Console.OutputEncoding = Encoding.UTF8;
-                    Console.WriteLine("Clash 一键切换 v1.1.0");
+                    Console.WriteLine("Clash 一键切换 v1.1.1");
                     Console.WriteLine();
                     Console.WriteLine("  ClashSwitch.exe              启动图形界面");
                     Console.WriteLine("  ClashSwitch.exe --selftest   自检（只读，不改任何配置）");
@@ -2222,7 +2336,7 @@ namespace ClashSwitch
             sw.Stop();
             Console.WriteLine("  耗时 " + sw.ElapsedMilliseconds + " ms");
             if (ex.Ok)
-                Console.WriteLine("  [OK] " + ex.Ip + "  " + ex.Country + " " + ex.City + "  " + ex.Timezone + "  [" + ex.Source + "]");
+                Console.WriteLine("  [OK] " + Core.MaskIp(ex.Ip) + "  " + ex.Country + " " + ex.City + "  " + ex.Timezone + "  [" + ex.Source + "]");
             else
             {
                 Console.WriteLine("  [!!] " + ex.Reason);

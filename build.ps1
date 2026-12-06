@@ -1,4 +1,4 @@
-# 编译 ClashSwitch.exe
+﻿# 编译 ClashSwitch.exe
 #
 # 用 Windows 自带的 csc.exe（.NET Framework 4.x 自带），无需安装任何东西。
 # 产物：dist\ClashSwitch.exe（单文件，可直接分发）
@@ -143,7 +143,7 @@ if (-not (Test-Path $iconPath)) {
 # ---------------------------------------------------------------------------
 # 程序集版本信息
 # ---------------------------------------------------------------------------
-$ver = '1.1.0.0'
+$ver = '1.1.1.0'
 $asmInfo = Join-Path $env:TEMP ('clashswitch-asm-' + [guid]::NewGuid().ToString('N') + '.cs')
 @"
 using System.Reflection;
