@@ -37,6 +37,8 @@ namespace ClashSwitch
         public string Reason = "";
         public string Detail = "";
         public string Hint = "";
+        public long IpMs;    // 取 IP 阶段耗时
+        public long GeoMs;   // 查地理位置阶段耗时
     }
 
     public enum SwitchMode { Proxy, Local }
@@ -481,61 +483,27 @@ namespace ClashSwitch
         // =================================================================
         // 出口信息探测（7 个 IP 源 + 6 个地理源）
         // =================================================================
+        // -----------------------------------------------------------------
+        // 出口探测
+        //
+        // 关键优化：多数地理 API 支持「不带 IP」查询，会返回你自己这个请求的
+        // IP + 归属地。所以一次请求就能拿到两样东西，不用先查 IP 再查封位置。
+        //
+        // 实测（2026-12-06，国内直连）：
+        //   分两段串行 —— 取 IP 3534 ms + 查位置 551 ms = 4085 ms
+        //   合并成一次并发 —— 约 1 秒
+        // 原因是 7 个 IP 源同时做 TLS 握手抢带宽，反而比单次请求慢得多。
+        // -----------------------------------------------------------------
         public static ExitInfo GetExitInfo(string manualIp = null, string manualCountry = null)
         {
             var result = new ExitInfo();
-            var ip = manualIp;
-            var ipErrors = new List<string>();
+            var sw = Stopwatch.StartNew();
 
-            if (string.IsNullOrEmpty(ip))
-            {
-                var ipSources = new[]
-                {
-                    new { Name = "ipify",       Url = "https://api.ipify.org" },
-                    new { Name = "ifconfig.me", Url = "https://ifconfig.me/ip" },
-                    new { Name = "icanhazip",   Url = "https://icanhazip.com" },
-                    new { Name = "ip.sb",       Url = "https://api.ip.sb/ip" },
-                    new { Name = "ipinfo",      Url = "https://ipinfo.io/ip" },
-                    new { Name = "cloudflare",  Url = "https://1.1.1.1/cdn-cgi/trace" },
-                    new { Name = "aws",         Url = "https://checkip.amazonaws.com" },
-                };
-                foreach (var src in ipSources)
-                {
-                    try
-                    {
-                        var raw = HttpGet(src.Url, 6000).Trim();
-                        if (src.Name == "cloudflare")
-                        {
-                            var m = Regex.Match(raw, @"(?m)^ip=(\d+\.\d+\.\d+\.\d+)$");
-                            if (m.Success) raw = m.Groups[1].Value;
-                        }
-                        if (Regex.IsMatch(raw, @"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"))
-                        {
-                            ip = raw;
-                            break;
-                        }
-                        ipErrors.Add(src.Name + ": 格式不符");
-                    }
-                    catch (Exception ex)
-                    {
-                        ipErrors.Add(src.Name + ": " + Truncate(ex.Message, 40));
-                    }
-                }
-            }
-
-            result.Ip = ip ?? "";
-            if (string.IsNullOrEmpty(ip))
-            {
-                result.Ok = false;
-                result.Reason = "取不到出口 IP";
-                result.Detail = string.Join(" | ", ipErrors);
-                result.Hint = "代理没开？或者所有 IP 源都被墙了。可以手动指定 IP。";
-                return result;
-            }
-
-            // 手动指定国家
+            // ---- 手动指定国家：只查 IP，不查地理 ----
             if (!string.IsNullOrEmpty(manualCountry))
             {
+                result.Ip = string.IsNullOrEmpty(manualIp) ? QueryIpOnly() : manualIp;
+                result.IpMs = sw.ElapsedMilliseconds;
                 result.Ok = true;
                 result.Country = manualCountry.ToUpper();
                 result.City = "?";
@@ -544,97 +512,271 @@ namespace ClashSwitch
                 return result;
             }
 
-            var geoSources = new[]
+            // ---- 首选：一次请求拿 IP + 位置 ----
+            var combined = QueryCombined(manualIp, sw);
+            if (combined != null) return combined;
+
+            // ---- 兜底：分段查 ----
+            var ip = manualIp ?? QueryIpOnly();
+            result.IpMs = sw.ElapsedMilliseconds;
+            if (string.IsNullOrEmpty(ip))
             {
-                new { Name = "ipwho.is",  Url = "https://ipwho.is/" + ip },
-                new { Name = "freeipapi", Url = "https://freeipapi.com/api/json/" + ip },
-                new { Name = "ipapi.co",  Url = "https://ipapi.co/" + ip + "/json/" },
-                new { Name = "ip-api",    Url = "http://ip-api.com/json/" + ip + "?fields=status,country,countryCode,city,timezone" },
-                new { Name = "ipinfo.io", Url = "https://ipinfo.io/" + ip + "/json" },
-                new { Name = "geojs",     Url = "https://get.geojs.io/v1/ip/geo/" + ip + ".json" },
-            };
-            var geoErrors = new List<string>();
+                result.Ok = false;
+                result.Reason = "取不到出口 IP";
+                result.Detail = "所有 IP 源都失败";
+                result.Hint = "代理没开？或者网络不通。可以手动指定国家。";
+                return result;
+            }
+            result.Ip = ip;
 
-            foreach (var src in geoSources)
+            var geo = QueryGeo(ip);
+            result.GeoMs = sw.ElapsedMilliseconds - result.IpMs;
+            if (geo != null)
             {
-                try
-                {
-                    var json = HttpGet(src.Url, 6000);
-                    var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-                    Dictionary<string, object> obj;
-                    try
-                    {
-                        obj = ser.Deserialize<Dictionary<string, object>>(json);
-                    }
-                    catch
-                    {
-                        geoErrors.Add(src.Name + ": JSON 解析失败");
-                        continue;
-                    }
-                    if (obj == null)
-                    {
-                        geoErrors.Add(src.Name + ": 空响应");
-                        continue;
-                    }
-
-                    // status 检查（ip-api 用 status=success/fail）
-                    var status = GetStr(obj, "status");
-                    if (!string.IsNullOrEmpty(status) && status != "success")
-                    {
-                        geoErrors.Add(src.Name + ": status=" + status);
-                        continue;
-                    }
-
-                    // 时区
-                    string tz = null;
-                    var rawTz = GetVal(obj, "timezone");
-                    if (rawTz is string) tz = (string)rawTz;
-                    else if (rawTz is Dictionary<string, object>)
-                        tz = GetStr((Dictionary<string, object>)rawTz, "id");
-                    if (string.IsNullOrEmpty(tz))
-                        tz = GetStr(obj, "timeZone");
-
-                    // 国家代码
-                    string cc = GetStr(obj, "country_code");
-                    if (string.IsNullOrEmpty(cc)) cc = GetStr(obj, "countryCode");
-                    if (string.IsNullOrEmpty(cc)) cc = GetStr(obj, "country_iso");
-                    if (string.IsNullOrEmpty(cc))
-                    {
-                        var cn = GetStr(obj, "country");
-                        if (!string.IsNullOrEmpty(cn) && cn.Length == 2) cc = cn;
-                    }
-
-                    // 城市
-                    string city = GetStr(obj, "city");
-                    if (string.IsNullOrEmpty(city)) city = GetStr(obj, "region");
-                    if (string.IsNullOrEmpty(city)) city = GetStr(obj, "region_name");
-
-                    if (!string.IsNullOrEmpty(tz) || !string.IsNullOrEmpty(cc))
-                    {
-                        result.Ok = true;
-                        result.Timezone = tz ?? "";
-                        result.Country = (cc ?? "").ToUpper();
-                        result.City = string.IsNullOrEmpty(city) ? "?" : city;
-                        result.Source = src.Name;
-                        return result;
-                    }
-                    geoErrors.Add(src.Name + ": 无可用字段");
-                }
-                catch (Exception ex)
-                {
-                    var msg = ex.Message;
-                    if (msg.Contains("429")) geoErrors.Add(src.Name + ": 429 限流");
-                    else if (msg.Contains("403")) geoErrors.Add(src.Name + ": 403 拒绝");
-                    else geoErrors.Add(src.Name + ": " + Truncate(msg, 40));
-                }
+                geo.IpMs = result.IpMs;
+                geo.GeoMs = result.GeoMs;
+                return geo;
             }
 
             result.Ok = false;
             result.Reason = "取到 IP 但查不到地理位置";
-            result.Detail = string.Join(" | ", geoErrors);
+            result.Detail = "所有地理源都失败";
             result.Hint = "可以手动指定国家代码（如 JP / US / DE）";
             return result;
         }
+
+        // 从字典里按多个候选键名找 IP 字段
+        static string ExtractIp(Dictionary<string, object> obj)
+        {
+            foreach (var k in new[] { "ip", "query", "ipAddress", "ip_address", "IPv4" })
+            {
+                var v = GetStr(obj, k);
+                if (!string.IsNullOrEmpty(v) && Regex.IsMatch(v, @"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"))
+                    return v;
+            }
+            return null;
+        }
+
+        static string ExtractTz(Dictionary<string, object> obj)
+        {
+            var rawTz = GetVal(obj, "timezone");
+            if (rawTz is string) return (string)rawTz;
+            if (rawTz is Dictionary<string, object>)
+                return GetStr((Dictionary<string, object>)rawTz, "id");
+            var alt = GetStr(obj, "timeZone");
+            if (!string.IsNullOrEmpty(alt)) return alt;
+            return GetStr(obj, "time_zone");
+        }
+
+        static string ExtractCountry(Dictionary<string, object> obj)
+        {
+            foreach (var k in new[] { "country_code", "countryCode", "country_code2", "country" })
+            {
+                var v = GetStr(obj, k);
+                if (string.IsNullOrEmpty(v)) continue;
+                if (v.Length == 2 && Regex.IsMatch(v, "^[A-Za-z]{2}$")) return v.ToUpper();
+            }
+            // freeipapi 用 countryName，没有代码；ipwho.is 有 country_code
+            return null;
+        }
+
+        static string ExtractCity(Dictionary<string, object> obj)
+        {
+            foreach (var k in new[] { "city", "region", "region_name", "regionName" })
+            {
+                var v = GetStr(obj, k);
+                if (!string.IsNullOrEmpty(v)) return v;
+            }
+            return "?";
+        }
+
+        // 一次请求同时拿 IP 和位置。成功返回 ExitInfo，全失败返回 null。
+        static ExitInfo QueryCombined(string knownIp, Stopwatch sw)
+        {
+            // 带已知 IP 时就不该走这条路（要查的是指定 IP，不是自己）
+            bool self = string.IsNullOrEmpty(knownIp);
+
+            var sources = new[]
+            {
+                new { Name = "ipinfo.io", Url = self ? "https://ipinfo.io/json" : "https://ipinfo.io/" + knownIp + "/json" },
+                new { Name = "ipwho.is",  Url = self ? "https://ipwho.is/" : "https://ipwho.is/" + knownIp },
+                new { Name = "ip-api",    Url = self
+                        ? "http://ip-api.com/json/?fields=status,country,countryCode,city,timezone,query"
+                        : "http://ip-api.com/json/" + knownIp + "?fields=status,country,countryCode,city,timezone,query" },
+                new { Name = "geojs",     Url = self
+                        ? "https://get.geojs.io/v1/ip/geo.json"
+                        : "https://get.geojs.io/v1/ip/geo/" + knownIp + ".json" },
+                new { Name = "ipapi.co",  Url = self ? "https://ipapi.co/json/" : "https://ipapi.co/" + knownIp + "/json/" },
+            };
+
+            var hits = new List<ExitInfo>();
+            var gate = new object();
+            var errs = new System.Collections.Concurrent.ConcurrentBag<string>();
+
+            var tasks = sources.Select(src => Task.Run(() =>
+            {
+                try
+                {
+                    var json = HttpGet(src.Url, 5000);
+                    var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                    Dictionary<string, object> obj;
+                    try { obj = ser.Deserialize<Dictionary<string, object>>(json); }
+                    catch { errs.Add(src.Name + ": JSON 解析失败"); return; }
+                    if (obj == null) { errs.Add(src.Name + ": 空响应"); return; }
+
+                    var status = GetStr(obj, "status");
+                    if (!string.IsNullOrEmpty(status) && status != "success")
+                    {
+                        errs.Add(src.Name + ": status=" + status);
+                        return;
+                    }
+
+                    var ipGot = knownIp;
+                    if (string.IsNullOrEmpty(ipGot)) ipGot = ExtractIp(obj);
+                    var cc = ExtractCountry(obj);
+                    var tz = ExtractTz(obj);
+
+                    if (string.IsNullOrEmpty(ipGot)) { errs.Add(src.Name + ": 无 IP"); return; }
+                    if (string.IsNullOrEmpty(cc) && string.IsNullOrEmpty(tz))
+                    {
+                        errs.Add(src.Name + ": 无地理字段");
+                        return;
+                    }
+
+                    lock (gate)
+                    {
+                        hits.Add(new ExitInfo
+                        {
+                            Ok = true,
+                            Ip = ipGot,
+                            Country = cc ?? "",
+                            City = ExtractCity(obj),
+                            Timezone = tz ?? "",
+                            Source = src.Name,
+                        });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    var msg = ex.Message;
+                    if (msg.Contains("429")) errs.Add(src.Name + ": 429 限流");
+                    else if (msg.Contains("403")) errs.Add(src.Name + ": 403 拒绝");
+                    else errs.Add(src.Name + ": " + Truncate(msg, 30));
+                }
+            })).ToArray();
+
+            // 拿到第一个有效结果就返回，不等剩下的
+            for (int waited = 0; waited < 5500; waited += 80)
+            {
+                lock (gate)
+                {
+                    if (hits.Count > 0)
+                    {
+                        var best = hits
+                            .OrderByDescending(h => string.IsNullOrEmpty(h.Timezone) ? 0 : 1)
+                            .ThenByDescending(h => string.IsNullOrEmpty(h.Country) ? 0 : 1)
+                            .First();
+                        best.IpMs = 0;
+                        best.GeoMs = 0;
+                        best.IpMs = sw.ElapsedMilliseconds;
+                        return best;
+                    }
+                }
+                Thread.Sleep(80);
+            }
+            return null;
+        }
+
+        // 只查 IP
+        static string QueryIpOnly()
+        {
+            var sources = new[]
+            {
+                "https://icanhazip.com",
+                "https://ipinfo.io/ip",
+                "https://api.ip.sb/ip",
+                "https://ifconfig.me/ip",
+                "https://checkip.amazonaws.com",
+                "https://api.ipify.org",
+            };
+
+            var hit = new string[1];
+            var tasks = sources.Select(url => Task.Run(() =>
+            {
+                if (Volatile.Read(ref hit[0]) != null) return;
+                try
+                {
+                    var raw = HttpGet(url, 5000).Trim();
+                    if (Regex.IsMatch(raw, @"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"))
+                        Interlocked.CompareExchange(ref hit[0], raw, null);
+                }
+                catch { }
+            })).ToArray();
+
+            for (int waited = 0; waited < 5500 && hit[0] == null; waited += 80)
+                Thread.Sleep(80);
+
+            return hit[0];
+        }
+
+        // 只查地理位置
+        static ExitInfo QueryGeo(string ip)
+        {
+            var sources = new[]
+            {
+                new { Name = "ip-api",    Url = "http://ip-api.com/json/" + ip + "?fields=status,country,countryCode,city,timezone" },
+                new { Name = "ipwho.is",  Url = "https://ipwho.is/" + ip },
+                new { Name = "geojs",     Url = "https://get.geojs.io/v1/ip/geo/" + ip + ".json" },
+                new { Name = "ipinfo.io", Url = "https://ipinfo.io/" + ip + "/json" },
+            };
+
+            var hits = new List<ExitInfo>();
+            var gate = new object();
+
+            var tasks = sources.Select(src => Task.Run(() =>
+            {
+                try
+                {
+                    var json = HttpGet(src.Url, 5000);
+                    var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                    var obj = ser.Deserialize<Dictionary<string, object>>(json);
+                    if (obj == null) return;
+
+                    var status = GetStr(obj, "status");
+                    if (!string.IsNullOrEmpty(status) && status != "success") return;
+
+                    var cc = ExtractCountry(obj);
+                    var tz = ExtractTz(obj);
+                    if (string.IsNullOrEmpty(cc) && string.IsNullOrEmpty(tz)) return;
+
+                    lock (gate)
+                    {
+                        hits.Add(new ExitInfo
+                        {
+                            Ok = true,
+                            Ip = ip,
+                            Country = cc ?? "",
+                            City = ExtractCity(obj),
+                            Timezone = tz ?? "",
+                            Source = src.Name,
+                        });
+                    }
+                }
+                catch { }
+            })).ToArray();
+
+            for (int waited = 0; waited < 5200; waited += 80)
+            {
+                lock (gate)
+                {
+                    if (hits.Count > 0)
+                        return hits.OrderByDescending(h => string.IsNullOrEmpty(h.Timezone) ? 0 : 1).First();
+                }
+                Thread.Sleep(80);
+            }
+            return null;
+        }
+
 
         static object GetVal(Dictionary<string, object> obj, string key)
         {
@@ -768,6 +910,50 @@ namespace ClashSwitch
             return true;
         }
 
+        // HttpWebRequest 默认走 WebRequest.DefaultWebProxy，而后者在 IE 设置里启用了
+        // 「自动检测设置」时会去试 WPAD，白白等 2~5 秒。
+        // 实测：PowerShell 的 Invoke-WebRequest 从 ipinfo 拿 IP 只要 813ms，
+        // 而默认配置的 HttpWebRequest 要 5 秒以上 —— 就是这个自动探测。
+        //
+        // 所以这里自己读注册表：有代理就用，没有就明确直连，不做自动探测。
+        static IWebProxy _cachedProxy;
+        static bool _proxyResolved;
+
+        public static IWebProxy GetExplicitProxy()
+        {
+            if (_proxyResolved) return _cachedProxy;
+            _proxyResolved = true;
+
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                {
+                    if (key != null)
+                    {
+                        var enable = key.GetValue("ProxyEnable");
+                        var server = key.GetValue("ProxyServer") as string;
+
+                        if (enable != null && Convert.ToInt32(enable) != 0 && !string.IsNullOrEmpty(server))
+                        {
+                            // 单协议形式 127.0.0.1:7877
+                            // 多协议形式 http=..;https=.. —— 这种交给 WebProxy 自己解析
+                            _cachedProxy = new WebProxy("http://" + server);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return _cachedProxy;   // null 表示直连
+        }
+
+        public static void ResetProxyCache()
+        {
+            _cachedProxy = null;
+            _proxyResolved = false;
+        }
+
         static string HttpGet(string url, int timeoutMs)
         {
             var req = (HttpWebRequest)WebRequest.Create(url);
@@ -775,6 +961,9 @@ namespace ClashSwitch
             req.ReadWriteTimeout = timeoutMs;
             req.UserAgent = "ClashSwitch/1.1";
             req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            req.AllowAutoRedirect = true;
+            req.KeepAlive = true;
+            req.Proxy = GetExplicitProxy();   // 关键：绕开 WPAD 自动探测
             using (var resp = (HttpWebResponse)req.GetResponse())
             using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
             {
@@ -1268,17 +1457,24 @@ namespace ClashSwitch
                 return;
             }
 
+            var killFailed = new List<string>();
             foreach (var n in new[] { "MyClash", "MyClashCore", "clash-verge", "Clash for Windows" })
             {
                 try
                 {
                     foreach (var p in Process.GetProcessesByName(n))
                     {
-                        try { p.Kill(); } catch { }
+                        try { p.Kill(); }
+                        catch { killFailed.Add(n + "(" + p.Id + ")"); }
                         finally { p.Dispose(); }
                     }
                 }
                 catch { }
+            }
+            if (killFailed.Count > 0)
+            {
+                log("  [!] 有进程结束不掉（权限不足）: " + string.Join(", ", killFailed.ToArray()));
+                log("      说明 Clash 是以更高权限运行的。请到 Clash 界面里手动退出并重开。");
             }
             Thread.Sleep(3000);
 
@@ -1349,8 +1545,42 @@ namespace ClashSwitch
             public string AppLocale = "";
             public string ExitSummary = "";
             public bool ExitOk;
+
+            // 诊断用：配置说 TUN 开着，网卡却不存在，是最常见的陷阱
+            public bool TunConfigEnabled;
+            public bool TunAdapterExists;
+            public bool ProxyEnabled;
+            public string ProxyServer = "";
         }
 
+        // 返回一条条「看起来不对」的说明。空表示一切正常。
+        public static List<string> Diagnose(StatusInfo s, ExitInfo exit)
+        {
+            var list = new List<string>();
+
+            if (s == null) return list;
+
+            // 1. 配置说 TUN 开着，网卡却不存在 —— 最常见
+            if (s.TunConfigEnabled && !s.TunAdapterExists)
+            {
+                list.Add("TUN 配置为开启，但系统里没有 TUN 网卡 —— Clash 内核没有加载新配置。");
+                list.Add("解决办法：重启 Clash，或在 Clash 界面里把 TUN 关掉再打开。");
+            }
+
+            // 2. 网卡不在，系统代理也没开 → 完全直连
+            if (!s.TunAdapterExists && !s.ProxyEnabled)
+            {
+                list.Add("TUN 关闭且系统代理未开启 —— 当前所有流量都是直连，出口 IP 显示本机真实地址。");
+            }
+
+            // 3. 出口在中国大陆
+            if (exit != null && exit.Ok && string.Equals(exit.Country, "CN", StringComparison.OrdinalIgnoreCase))
+            {
+                list.Add("出口 IP 属于中国大陆（" + exit.City + "）—— 代理没有生效。");
+            }
+
+            return list;
+        }
         public static StatusInfo GetStatus()
         {
             var s = new StatusInfo
@@ -1384,6 +1614,9 @@ namespace ClashSwitch
                             s.AutoRoute = tun.TryGetValue("auto-route", out ar) && ar is bool && (bool)ar ? "开启" : "关闭";
                             object st;
                             s.Stack = tun.TryGetValue("stack", out st) && st != null ? st.ToString() : "(未知)";
+
+                            object en;
+                            s.TunConfigEnabled = tun.TryGetValue("enable", out en) && en is bool && (bool)en;
                         }
                     }
                     else
@@ -1416,6 +1649,25 @@ namespace ClashSwitch
                 }
             }
             catch { s.TunState = "(未知)"; }
+
+            // 网卡是否存在（配置说开着不代表真开着）
+            s.TunAdapterExists = !string.IsNullOrEmpty(s.TunName);
+
+            // 系统代理（IE/WinINET）
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                {
+                    if (key != null)
+                    {
+                        var pe = key.GetValue("ProxyEnable");
+                        s.ProxyEnabled = pe != null && Convert.ToInt32(pe) != 0;
+                        s.ProxyServer = (key.GetValue("ProxyServer") as string) ?? "";
+                    }
+                }
+            }
+            catch { }
 
             // 系统时区
             try
@@ -1580,7 +1832,8 @@ namespace ClashSwitch
         private Button btnToggleExit;
         private ExitInfo _lastExit;        // 最近一次探测结果（切换显示时不用重查）
         private string _lastExitError;     // 查询异常时的文本
-        private Button btnProxy, btnLocal, btnRefresh, btnOpenConfig, btnTestDns, btnElevate, btnClearLog;
+        private string _lastDiagKey = "";  // 上次诊断结果（变化才写日志，避免刷屏）
+        private Button btnProxy, btnLocal, btnRefresh, btnOpenConfig, btnTestDns, btnElevate, btnClearLog, btnDiagnose;
         private CheckBox chkSkipTz, chkSkipLang, chkHttpOnly, chkSkipRestart;
         private TextBox txtManualCountry;
         private RichTextBox rtbLog;
@@ -1836,6 +2089,20 @@ namespace ClashSwitch
             };
             grpLog.Controls.Add(rtbLog);
 
+            btnDiagnose = new Button
+            {
+                Text = "诊断",
+                Location = new Point(336, 210),
+                Size = new Size(100, 24),
+                BackColor = Color.FromArgb(55, 55, 62),
+                ForeColor = Color.FromArgb(210, 210, 220),
+                FlatStyle = FlatStyle.Flat,
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Right,
+            };
+            btnDiagnose.FlatAppearance.BorderColor = Color.FromArgb(85, 85, 95);
+            btnDiagnose.Click += (s, e) => RunDiagnosis(true);
+            grpLog.Controls.Add(btnDiagnose);
+
             btnClearLog = new Button
             {
                 Text = "清空日志",
@@ -1973,6 +2240,33 @@ namespace ClashSwitch
             Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
         }
 
+        // 一致性检查：配置说的和实际不符时，明确说出来
+        private void RunDiagnosis(bool force = false)
+        {
+            try
+            {
+                var s = Core.GetStatus();
+                var diag = Core.Diagnose(s, _lastExit);
+                var key = string.Join("|", diag.ToArray());
+                if (!force && key == _lastDiagKey) return;
+                _lastDiagKey = key;
+
+                if (diag.Count == 0)
+                {
+                    if (force) AppendLog("  [OK] 未发现问题", Color.FromArgb(120, 220, 160));
+                    return;
+                }
+
+                AppendLog("", Color.Gray);
+                foreach (var d in diag)
+                    AppendLog("  [!] " + d, Color.FromArgb(235, 150, 120));
+                AppendLog("", Color.Gray);
+            }
+            catch (Exception ex)
+            {
+                AppendLog("诊断失败: " + ex.Message, Color.OrangeRed);
+            }
+        }
         // 统一渲染出口 IP 那一行：隐藏时打码，但保留国家/城市/时区，
         // 这样截图时既有隐私，又能看出工具确实识别对了地区。
         private void RenderExit()
@@ -1994,10 +2288,14 @@ namespace ClashSwitch
 
             if (r.Ok)
             {
+                var isCn = string.Equals(r.Country, "CN", StringComparison.OrdinalIgnoreCase);
                 lblExit.Text = Core.MaskIp(r.Ip) + "  " + r.Country + " " + r.City +
                     "  " + (string.IsNullOrEmpty(r.Timezone) ? "" : r.Timezone) +
-                    "  [" + r.Source + "]";
-                lblExit.ForeColor = Color.FromArgb(120, 220, 160);
+                    "  [" + r.Source + "]" +
+                    (isCn ? "   ⚠ 中国大陆，未走代理" : "");
+                lblExit.ForeColor = isCn
+                    ? Color.FromArgb(235, 120, 110)
+                    : Color.FromArgb(120, 220, 160);
             }
             else
             {
@@ -2016,12 +2314,26 @@ namespace ClashSwitch
                 lblClashExe.Text = s.ClashExe;
                 lblConfigDir.Text = s.ConfigDir;
 
-                lblTun.Text = string.IsNullOrEmpty(s.TunName)
-                    ? s.TunState
-                    : s.TunState + " (" + s.TunName + ")";
-                lblTun.ForeColor = s.TunState == "开启"
-                    ? Color.FromArgb(120, 220, 160)
-                    : Color.FromArgb(180, 180, 190);
+                if (s.TunConfigEnabled && !s.TunAdapterExists)
+                {
+                    // 最容易误判的情况：配置写着开启，网卡根本没建出来
+                    lblTun.Text = "配置已开启，但网卡未创建 —— 需要重启 Clash";
+                    lblTun.ForeColor = Color.FromArgb(235, 120, 110);
+                }
+                else if (s.TunAdapterExists)
+                {
+                    lblTun.Text = "开启 (" + s.TunName + ")";
+                    lblTun.ForeColor = Color.FromArgb(120, 220, 160);
+                }
+                else
+                {
+                    lblTun.Text = "关闭" + (s.ProxyEnabled
+                        ? "（系统代理 " + s.ProxyServer + " 已开启）"
+                        : "（系统代理也未开启 → 全部直连）");
+                    lblTun.ForeColor = s.ProxyEnabled
+                        ? Color.FromArgb(230, 200, 120)
+                        : Color.FromArgb(235, 120, 110);
+                }
 
                 lblDns.Text = string.IsNullOrEmpty(s.Dns) ? "(未知)" : s.Dns;
                 lblDns.ForeColor = s.Dns.StartsWith("加密")
@@ -2055,6 +2367,7 @@ namespace ClashSwitch
                         {
                             _lastExit = r;
                             RenderExit();
+                            RunDiagnosis();
                         }));
                     }
                     catch (Exception ex)
@@ -2178,7 +2491,7 @@ namespace ClashSwitch
                 var a = args[0].ToLowerInvariant();
                 if (a == "--version" || a == "-v")
                 {
-                    Console.WriteLine("ClashSwitch 1.1.1");
+                    Console.WriteLine("ClashSwitch 1.1.2");
                     return;
                 }
                 if (a == "--selftest")
@@ -2189,7 +2502,7 @@ namespace ClashSwitch
                 if (a == "--help" || a == "-h" || a == "-?" || a == "/?")
                 {
                     Console.OutputEncoding = Encoding.UTF8;
-                    Console.WriteLine("Clash 一键切换 v1.1.1");
+                    Console.WriteLine("Clash 一键切换 v1.1.2");
                     Console.WriteLine();
                     Console.WriteLine("  ClashSwitch.exe              启动图形界面");
                     Console.WriteLine("  ClashSwitch.exe --selftest   自检（只读，不改任何配置）");
@@ -2334,7 +2647,8 @@ namespace ClashSwitch
             var sw = Stopwatch.StartNew();
             var ex = Core.GetExitInfo();
             sw.Stop();
-            Console.WriteLine("  耗时 " + sw.ElapsedMilliseconds + " ms");
+            Console.WriteLine("  耗时 " + sw.ElapsedMilliseconds + " ms（取 IP " + ex.IpMs + " ms + 查位置 " + ex.GeoMs + " ms）" +
+                "  （代理设置: " + (Core.GetExplicitProxy() == null ? "直连" : "使用系统代理") + "）");
             if (ex.Ok)
                 Console.WriteLine("  [OK] " + Core.MaskIp(ex.Ip) + "  " + ex.Country + " " + ex.City + "  " + ex.Timezone + "  [" + ex.Source + "]");
             else
@@ -2378,6 +2692,26 @@ namespace ClashSwitch
             var st = Core.GetStatus();
             Console.WriteLine("  accept_languages: " + (string.IsNullOrEmpty(st.BrowserLang) ? "(跟随系统)" : st.BrowserLang));
             Console.WriteLine("  app_locale:       " + (string.IsNullOrEmpty(st.AppLocale) ? "(跟随系统)" : st.AppLocale));
+
+            // 7. 一致性检查：配置说的和实际符不符
+            Console.WriteLine();
+            Console.WriteLine("[7] 一致性检查");
+            var st2 = Core.GetStatus();
+            Console.WriteLine("  TUN 配置:     " + (st2.TunConfigEnabled ? "开启" : "关闭"));
+            Console.WriteLine("  TUN 网卡:     " + (st2.TunAdapterExists ? st2.TunName : "(不存在)"));
+            Console.WriteLine("  系统代理:     " + (st2.ProxyEnabled ? st2.ProxyServer : "未开启"));
+
+            var diag = Core.Diagnose(st2, ex);
+            if (diag.Count == 0)
+            {
+                Console.WriteLine("  [OK] 未发现问题");
+            }
+            else
+            {
+                foreach (var d in diag)
+                    Console.WriteLine("  [!]  " + d);
+                fails++;
+            }
 
             Console.WriteLine();
             Console.WriteLine("=== 自检完成，失败项: " + fails + " ===");

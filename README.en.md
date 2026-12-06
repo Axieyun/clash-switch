@@ -355,6 +355,63 @@ Sample output:
 
 ---
 
+## Showing a China IP? Check these three lines first
+
+If you are on global TUN but the app reports a mainland-China IP, **the TUN adapter
+usually never came up** — the detection is not wrong. The status panel says so
+directly:
+
+```
+TUN       Config says on, but no adapter was created — restart Clash   ← red
+Exit IP   112.24.141.128  CN Wuxi  Asia/Shanghai                      ← red
+          WARNING: mainland China, not proxied
+```
+
+and the log spells it out:
+
+```
+[!] TUN is enabled in the config, but no TUN adapter exists in the system
+    — the Clash core never loaded the new config.
+[!] Fix: restart Clash, or toggle TUN off and on in the Clash UI.
+[!] TUN is off and the system proxy is off — all traffic is going direct,
+    so the exit IP is your real address.
+[!] The exit IP is in mainland China (Wuxi) — the proxy is not in effect.
+```
+
+### Why it happens
+
+Clash stores its settings in `shared_preferences.json`, but **the core reads them
+only at startup**. If a script (or another tool) rewrites the config while Clash is
+already running, the UI may show TUN as enabled while the core still runs the old
+state — and no adapter is ever created.
+
+That "config says on, reality says off" state is the most misleading one, which is
+why the app calls it out separately.
+
+### How to fix it
+
+In order:
+
+1. **Toggle TUN off and on in the Clash UI** (fastest, no restart)
+2. **Quit Clash completely and reopen it** so the core re-reads the config
+3. If Clash runs elevated and this app does not, the app reports
+   "some processes could not be terminated (access denied)" — restart Clash by hand
+
+Afterwards click Refresh: the `TUN` row should turn green (`on (Clash Plus)`) and the
+exit IP should follow your node's country.
+
+### The three numbers used for the check
+
+| Check | Healthy | Broken |
+|---|---|---|
+| TUN in config | on | on |
+| TUN adapter | exists | **missing** ← the problem |
+| System proxy | either | off |
+
+All three disagreeing at once means you really are going direct.
+
+---
+
 ## FAQ
 
 ### "Can't detect exit IP", and the script keeps looping
