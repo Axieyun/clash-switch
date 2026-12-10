@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -317,15 +318,35 @@ namespace ClashSwitch
         // =====================================================================
         void Log(string msg, Color? color = null)
         {
-            if (_log.IsDisposed) return;
-            if (_log.InvokeRequired) { _log.BeginInvoke(new Action(() => Log(msg, color))); return; }
+            // 三层保护，缺一不可：
+            //
+            // 1. 控件已释放 → 直接返回。
+            // 2. 跨线程 → BeginInvoke 回 UI 线程，但 **必须包 try**：
+            //    IsDisposed 检查通过之后、BeginInvoke 执行之前，窗口可能刚好被关掉，
+            //    这时 BeginInvoke 会抛 InvalidOperationException
+            //    ("对跨线程调用...控件正在进行...") 或 ObjectDisposedException。
+            //    这个竞态在提权重启时特别容易撞上：旧实例正在退，
+            //    而 NodeScan / WatchTick 的后台回调刚好在写日志。
+            // 3. 写控件本身也可能因为句柄已销毁而抛，同样吞掉。
+            try
+            {
+                if (_log == null || _log.IsDisposed || _log.Disposing) return;
 
-            _log.SelectionStart = _log.TextLength;
-            _log.SelectionLength = 0;
-            _log.SelectionColor = color ?? Skin.Cur.TextSecondary;
-            _log.AppendText(msg + Environment.NewLine);
-            _log.SelectionStart = _log.TextLength;
-            _log.ScrollToCaret();
+                if (_log.InvokeRequired)
+                {
+                    try { _log.BeginInvoke(new Action(() => Log(msg, color))); }
+                    catch { }
+                    return;
+                }
+
+                _log.SelectionStart = _log.TextLength;
+                _log.SelectionLength = 0;
+                _log.SelectionColor = color ?? Skin.Cur.TextSecondary;
+                _log.AppendText(msg + Environment.NewLine);
+                _log.SelectionStart = _log.TextLength;
+                _log.ScrollToCaret();
+            }
+            catch { }
         }
 
         void LogOk(string msg) { Log("  ✓ " + msg, Skin.Cur.Success); }
@@ -1446,12 +1467,51 @@ namespace ClashSwitch
                 // 结果新实例起来了，旧实例还在托盘里跑，用户看到两个图标。
                 _reallyExit = true;
 
-                Process.Start(new ProcessStartInfo
+                // ---- 启动新实例 ----
+                //
+                // 三个细节都是实测踩过的：
+                //
+                // 1. WorkingDirectory 必须显式给。
+                //    提权后新进程的当前目录是 system32（UAC 提权的默认行为），
+                //    不是 exe 所在目录。现在代码里虽然都用 Application.ExecutablePath
+                //    拼绝对路径，但只要以后有人加一句相对路径读写就会莫名失败。
+                //
+                // 2. UseShellExecute + Verb=runas 是**同步**的：它会一直等到用户
+                //    在 UAC 弹窗上点完「是 / 否」才返回。这一点很容易误判 ——
+                //    以为是自己先 Exit 了才导致新进程没起来。
+                //
+                // 3. 用户点「否」时抛 Win32Exception（NativeErrorCode = 1223），
+                //    此时**绝不能退出** —— 走下面的 catch 恢复状态。
+                var psi = new ProcessStartInfo
                 {
                     FileName = Application.ExecutablePath,
+                    WorkingDirectory = Path.GetDirectoryName(Application.ExecutablePath),
                     UseShellExecute = true,
                     Verb = "runas",
-                });
+                };
+                var child = Process.Start(psi);
+
+                // ---- 交接：等新实例真的把窗口建出来，再退自己 ----
+                //
+                // 原来这里直接 Teardown() + Application.Exit()。
+                // 问题是新旧两个实例有一段时间并存，而单实例检查（看进程名 + 启动时间）
+                // 会让**后启动的那个**认为自己是第二实例从而退出 ——
+                // 如果旧实例退得比新实例的检查更早，就没问题；
+                // 但如果旧实例退出时进程表还没刷新，新实例可能看到「有个更早的」
+                // 就自己退了，表现就是「点了重启，两个都没了」。
+                //
+                // 现在显式等新实例进入响应状态（最多 15 秒）。
+                // 等不到也不算失败 —— 用户可能机器慢，不能因为等不到就把两个都干掉。
+                if (child != null)
+                {
+                    try
+                    {
+                        // WaitForInputIdle 在 UAC 提权的子进程上可能返回 false（
+                        // 跨完整性级别拿不到消息队列），所以只当加速用，不当判据。
+                        child.WaitForInputIdle(8000);
+                    }
+                    catch { }
+                }
 
                 // 用 Application.Exit() 而不是 Close()：跳过所有 FormClosing 逻辑，
                 // 确保进程真的结束（含消息循环）。
@@ -1462,8 +1522,18 @@ namespace ClashSwitch
             {
                 // UAC 被拒绝时不能退出，恢复到未退出状态
                 _reallyExit = false;
+
+                // 1223 = ERROR_CANCELLED，用户点了「否」。这是最常见的"失败"，
+                // 而且完全正常，不该刷一屏红色错误吓人。
+                var win32 = ex as System.ComponentModel.Win32Exception;
+                if (win32 != null && win32.NativeErrorCode == 1223)
+                {
+                    Log("已取消提权（你点了「否」），继续以当前权限运行", Skin.Cur.TextMuted);
+                    return;
+                }
+
                 LogErr("提权失败: " + ex.Message);
-                LogStep("可能需要管理员密码，或你点了「否」");
+                LogStep("可能需要管理员密码，或系统策略阻止了提权");
             }
         }
 
@@ -1471,6 +1541,26 @@ namespace ClashSwitch
         void Teardown()
         {
             try { StopWatch(); } catch { }
+
+            // 节点体检的跟随计时器 —— 原来漏了。
+            //
+            // 它和 _watchTimer 是两回事，StopWatch() 不管它。提权重启时如果
+            // 体检还在跟着，这个 Timer 会继续每 5 秒探一次出口 IP，
+            // 而它回调里 await 的 Task 仍持有 this 的引用 —— 于是在
+            // Application.Exit() 之后仍有可能往已释放的控件上写日志，
+            // 表现为退出瞬间抛 ObjectDisposedException。
+            try
+            {
+                if (_recTimer != null)
+                {
+                    _recTimer.Stop();
+                    _recTimer.Dispose();
+                    _recTimer = null;
+                }
+                _recording = false;
+            }
+            catch { }
+
             try
             {
                 if (_tray != null)

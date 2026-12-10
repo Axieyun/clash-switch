@@ -1,4 +1,4 @@
-﻿// Clash 一键切换 —— 中文 GUI 版
+// Clash 一键切换 —— 中文 GUI 版
 //
 // 编译：见 build.ps1（用 Windows 自带的 csc.exe，无需安装任何东西）
 // 依赖：仅 .NET Framework 4.x（Windows 10/11 自带）
@@ -282,7 +282,7 @@ namespace ClashSwitch
             return Path.Combine(dir, "settings.ini");
         }
 
-        public const string Version = "4.6.0";
+        public const string Version = "4.6.1";
 
         // 查 GitHub 最新 release。失败静默 —— 网络不通不该打扰用户。
         public static async Task<string> GetLatestVersionAsync()
@@ -2586,13 +2586,41 @@ namespace ClashSwitch
         static extern bool AttachConsole(int dwProcessId);
         const int ATTACH_PARENT_PROCESS = -1;
 
+        /// <summary>
+        /// 挂控制台并切 UTF-8，**任何一步失败都吞掉**。
+        ///
+        /// ## 为什么必须 try
+        ///
+        /// 这是实测崩过的位置（事件日志 CLR20r3 / .NET Runtime 1026）：
+        ///
+        ///     异常信息: System.IO.IOException
+        ///       在 System.IO.__Error.WinIOError(Int32, String)
+        ///       在 System.Console.set_OutputEncoding(Text.Encoding)
+        ///       在 ClashSwitch.Program.Main(String[])
+        ///
+        /// `AttachConsole` 失败只返回 false 不抛异常，所以很多人以为没事 ——
+        /// 但真正会抛的是紧接着的 `Console.OutputEncoding = Encoding.UTF8`：
+        /// 当进程没有任何标准输出句柄时（被 `start /b`、计划任务、
+        /// 某些启动器或 UAC 提权链拉起），设置编码会走 Win32 SetConsoleOutputCP，
+        /// 拿不到句柄就抛 IOException，**整个进程直接终止**。
+        ///
+        /// 修不好也不影响正事：控制台输出本来就是"有就看，没有算了"，
+        /// 结果另外都写进了 exe 旁边的 txt 文件。
+        /// 为了这个把进程搞崩，比看不到输出严重得多。
+        /// </summary>
+        static void TryAttachConsole()
+        {
+            try { AttachConsole(ATTACH_PARENT_PROCESS); } catch { }
+            try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+        }
+
         [STAThread]
         static void Main(string[] args)
         {
             // ---- 命令行模式（自检 / 排错，不弹窗）----
             if (args != null && args.Length > 0)
             {
-                AttachConsole(ATTACH_PARENT_PROCESS);
+                TryAttachConsole();
 
                 var a = args[0].ToLowerInvariant();
                 if (a == "--version" || a == "-v")
@@ -2631,8 +2659,7 @@ namespace ClashSwitch
                 }
                 if (a == "--ipv6")
                 {
-                    AttachConsole(ATTACH_PARENT_PROCESS);
-                    Console.OutputEncoding = Encoding.UTF8;
+                    TryAttachConsole();
                     Core.Initialize();
 
                     var sub = args.Length > 1 ? args[1].ToLowerInvariant() : "status";
@@ -2688,8 +2715,7 @@ namespace ClashSwitch
                 }
                 if (a == "--claude-exit")
                 {
-                    AttachConsole(ATTACH_PARENT_PROCESS);
-                    Console.OutputEncoding = Encoding.UTF8;
+                    TryAttachConsole();
                     Core.Initialize();
 
                     Console.WriteLine();
@@ -2721,8 +2747,7 @@ namespace ClashSwitch
                 }
                 if (a == "--ip-risk")
                 {
-                    AttachConsole(ATTACH_PARENT_PROCESS);
-                    Console.OutputEncoding = Encoding.UTF8;
+                    TryAttachConsole();
                     Core.Initialize();
 
                     var targetIp = args.Length > 1 ? args[1] : Core.QueryIpOnly();
@@ -2761,8 +2786,7 @@ namespace ClashSwitch
                 }
                 if (a == "--node-scan" || a == "--node-scan-enable")
                 {
-                    AttachConsole(ATTACH_PARENT_PROCESS);
-                    Console.OutputEncoding = Encoding.UTF8;
+                    TryAttachConsole();
                     Core.Initialize();
 
                     if (a == "--node-scan-enable")
@@ -2802,8 +2826,7 @@ namespace ClashSwitch
                 }
                 if (a == "--node-test")
                 {
-                    AttachConsole(ATTACH_PARENT_PROCESS);
-                    Console.OutputEncoding = Encoding.UTF8;
+                    TryAttachConsole();
                     Core.Initialize();
 
                     Console.WriteLine();
@@ -2820,8 +2843,7 @@ namespace ClashSwitch
                 }
                 if (a == "--scamalytics")
                 {
-                    AttachConsole(ATTACH_PARENT_PROCESS);
-                    Console.OutputEncoding = Encoding.UTF8;
+                    TryAttachConsole();
                     Core.Initialize();
 
                     var targetIp = args.Length > 1 ? args[1] : Core.QueryIpOnly();
@@ -2844,8 +2866,7 @@ namespace ClashSwitch
                 }
                 if (a == "--dns-leak")
                 {
-                    AttachConsole(ATTACH_PARENT_PROCESS);
-                    Console.OutputEncoding = Encoding.UTF8;
+                    TryAttachConsole();
                     Core.Initialize();
                     var rounds = (args.Length > 1 && args[1] == "-e") ? 8 : 5;
 
@@ -2890,8 +2911,7 @@ namespace ClashSwitch
                 }
                 if (a == "--webrtc-test")
                 {
-                    AttachConsole(ATTACH_PARENT_PROCESS);
-                    Console.OutputEncoding = Encoding.UTF8;
+                    TryAttachConsole();
                     Core.Initialize();
                     var r = WebRtcProbe.Run(msg => Console.WriteLine(msg));
                     var path = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "webrtc-test.txt");
@@ -2901,7 +2921,7 @@ namespace ClashSwitch
                 }
                 if (a == "--help" || a == "-h" || a == "-?" || a == "/?")
                 {
-                    Console.OutputEncoding = Encoding.UTF8;
+                    try { Console.OutputEncoding = Encoding.UTF8; } catch { }
                     Console.WriteLine("Clash 一键切换 v1.2.0");
                     Console.WriteLine();
                     Console.WriteLine("  ClashSwitch.exe              启动图形界面");
@@ -3049,7 +3069,7 @@ namespace ClashSwitch
 
             try
             {
-                Console.OutputEncoding = Encoding.UTF8;
+                try { Console.OutputEncoding = Encoding.UTF8; } catch { }
                 Console.Write(text);
                 Console.Out.Flush();
             }
