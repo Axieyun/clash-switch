@@ -97,22 +97,21 @@ carries no redistribution concerns.
 **Cons**: requires access to clashplus.io — which may be unreachable if you
 have no proxy yet.
 
-### Option B: use the backup in this repo
+### The chicken-and-egg problem
 
-```
-downloads/ClashPlus-1.2.6-x64-setup.exe
-```
+The only inconvenience: reaching clashplus.io may itself require a working proxy.
 
-**Pros**: works without any existing proxy.
-**Cons**: one version behind the official site (1.2.6 vs 1.2.7), unsigned, and
-this is third-party closed-source software — redistribution here grants no license.
+**This repo no longer ships an offline installer.** It previously carried a 1.2.6
+backup, now removed — it is third-party **closed-source commercial software**
+(`All rights reserved`), redistribution grants no license, and it was a 34 MB
+unsigned binary.
 
-Full details, hash verification, and how to choose → **[downloads/README.md](downloads/README.md)**
+If you are stuck at this step you can:
 
-> [!IMPORTANT]
-> The installer in `downloads/` is **not** this project's product. It is
-> third-party software (copyright holder: clashplus.io). Prefer the official
-> site — it is newer and avoids redistribution entirely.
+- tether through a phone hotspot or borrow a node temporarily, install, then update
+- or use any other client you can obtain (see "Supported clients" below)
+
+→ See **[downloads/README.md](downloads/README.md)**
 
 ### Other clients work too
 
@@ -638,7 +637,6 @@ immediately.
 | `install.ps1` | One-line installer |
 | `docs/screenshot.png` | UI screenshot |
 | `downloads/README.md` | Client download guide (two options + copyright notice) |
-| `downloads/ClashPlus-1.2.6-x64-setup.exe` | Third-party client installer backup |
 
 ---
 
