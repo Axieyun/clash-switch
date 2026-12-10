@@ -296,7 +296,7 @@ namespace ClashSwitch
             return Path.Combine(dir, "settings.ini");
         }
 
-        public const string Version = "4.9.0";
+        public const string Version = "4.9.1";
 
         // 查 GitHub 最新 release。失败静默 —— 网络不通不该打扰用户。
         public static async Task<string> GetLatestVersionAsync()
@@ -1696,17 +1696,24 @@ namespace ClashSwitch
         // =================================================================
         // 浏览器语言
         // =================================================================
-        class BrowserPaths
+        internal class BrowserPaths
         {
             public string Name;
             public string Pref;
             public string State;
         }
 
-        static BrowserPaths GetBrowserPaths()
+        /// <summary>
+        /// 列出**所有**装了的浏览器配置。
+        ///
+        /// 原来只返回第一个存在的 —— 用户同时装了 Chrome 和 Edge 时，
+        /// Edge 永远改不到（或者反过来）。表现就是「改了没反应 / 改不回来」，
+        /// 而且完全看不出原因。
+        /// </summary>
+        internal static List<BrowserPaths> GetBrowserPaths()
         {
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            var list = new[]
+            var list = new List<BrowserPaths>
             {
                 new BrowserPaths
                 {
@@ -1721,15 +1728,36 @@ namespace ClashSwitch
                     State = Path.Combine(local, @"Microsoft\Edge\User Data\Local State")
                 },
             };
-            foreach (var b in list)
+            return list.FindAll(b => File.Exists(b.Pref) || File.Exists(b.State));
+        }
+
+        /// <summary>给 CLI 显示用：空值 / 空字符串都显示成「(跟随系统)」</summary>
+        internal static string Show(string v)
+        {
+            return string.IsNullOrEmpty(v) ? "(跟随系统)" : "\"" + v + "\"";
+        }
+
+        /// <summary>读文件，失败返回空串（CLI 校验用）</summary>
+        internal static string SafeRead(string path)
+        {
+            try { return File.Exists(path) ? File.ReadAllText(path, Encoding.UTF8) : ""; }
+            catch { return ""; }
+        }
+
+        /// <summary>读回校验：字段是不是真的不在了</summary>
+        internal static bool FieldGone(string path, string field)
+        {
+            try
             {
-                if (File.Exists(b.Pref) || File.Exists(b.State)) return b;
+                if (!File.Exists(path)) return true;
+                var s = File.ReadAllText(path, Encoding.UTF8);
+                return GetJsonStr(s, field) == null;
             }
-            return null;
+            catch { return false; }
         }
 
         // 从 JSON 文本里读字符串字段（不解析整个文件，避免 234KB 往返风险）
-        static string GetJsonStr(string json, string name)
+        internal static string GetJsonStr(string json, string name)
         {
             if (string.IsNullOrEmpty(json)) return null;
             var m = Regex.Match(json, "\"" + Regex.Escape(name) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
@@ -1761,16 +1789,57 @@ namespace ClashSwitch
             return json.Substring(0, at) + newField + sep + json.Substring(at);
         }
 
+        /// <summary>
+        /// 从 JSON 文本里**彻底删掉**一个字符串字段（连带处理逗号）。
+        ///
+        /// ## 这里出过一个真事故（v4.9.1 修的）
+        ///
+        /// 原来的实现有两个逗号分支（前有逗号 / 后有逗号），
+        /// 都匹配不上时兜底写成 `"app_locale":""`。
+        ///
+        /// 而 Chrome 的 `Local State` 里 `intl` 段**通常只有 app_locale 一个键**：
+        ///
+        ///     "intl":{"app_locale":"ja"}
+        ///
+        /// 前后都没有逗号 → 两个分支全落空 → 走兜底 → 变成：
+        ///
+        ///     "intl":{"app_locale":""}
+        ///
+        /// 空字符串在 Chrome 眼里**不是「跟随系统」，而是一个显式值**。
+        /// 结果就是用户点了「语言→系统」也回不去，界面继续锁在日语。
+        /// 实测现场就是这个状态，`accept_languages` 也还留着 `ja,en-US,en`。
+        ///
+        /// ## 现在的做法
+        ///
+        /// 按「从最特殊到最一般」的顺序试，**都能真删掉**：
+        ///   1. 它是对象里唯一的成员：  {"k":"v"}   → {}
+        ///   2. 后面有逗号：            "k":"v",    → 删
+        ///   3. 前面有逗号：            ,"k":"v"    → 删
+        ///   4. 以上都不匹配（JSON 有异常）：**原样返回，不写坏值**
+        ///
+        /// 第 4 条很重要：宁可这次没删掉、让上层校验报错，
+        /// 也不要写一个看起来"处理过了"的空串糊弄过去 ——
+        /// 那正是这个 bug 藏了这么久的原因。
+        /// </summary>
         static string RemoveJsonStr(string json, string name)
         {
             var fieldRe = "\"" + Regex.Escape(name) + "\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"";
             if (!Regex.IsMatch(json, fieldRe)) return json;
 
-            var after = new Regex("(" + fieldRe + "\\s*,\\s*)").Replace(json, "", 1);
-            if (after != json) return after;
-            after = new Regex("(,\\s*" + fieldRe + ")").Replace(json, "", 1);
-            if (after != json) return after;
-            return new Regex(fieldRe).Replace(json, "\"" + name + "\":\"\"", 1);
+            // 1) 对象里唯一成员 → 整个对象清空
+            var a = Regex.Replace(json, "\\{\\s*" + fieldRe + "\\s*\\}", "{}");
+            if (a != json) return a;
+
+            // 2) 后面跟逗号（可能有多个同名键，全删）
+            a = Regex.Replace(json, "\\s*" + fieldRe + "\\s*,", "");
+            if (a != json) return a;
+
+            // 3) 前面有逗号
+            a = Regex.Replace(json, ",\\s*" + fieldRe, "");
+            if (a != json) return a;
+
+            // 4) 删不掉就原样返回 —— 绝不写空串
+            return json;
         }
 
         /// <summary>
@@ -1857,8 +1926,8 @@ namespace ClashSwitch
 
         public static bool SetBrowserLanguage(string lang, bool httpOnly, Action<string> log)
         {
-            var paths = GetBrowserPaths();
-            if (paths == null)
+            var all = GetBrowserPaths();
+            if (all.Count == 0)
             {
                 log("没找到 Chrome / Edge 配置，跳过");
                 return false;
@@ -1877,79 +1946,149 @@ namespace ClashSwitch
             if (lang == "en-US") accept = "en-US,en";
             if (lang == "en") accept = "en";
 
-            try
+            bool anyOk = false;
+            foreach (var paths in all)
             {
-                if (File.Exists(paths.Pref))
+                try
                 {
-                    var pref = File.ReadAllText(paths.Pref, Encoding.UTF8);
-                    try { File.Copy(paths.Pref, paths.Pref + ".bak", true); } catch { }
-                    pref = SetJsonStr(pref, "accept_languages", accept, "intl");
-                    pref = SetJsonStr(pref, "selected_languages", accept, "intl");
-                    File.WriteAllText(paths.Pref, pref, new UTF8Encoding(false));
-                    log("Preferences.accept_languages = " + accept);
-                }
+                    if (File.Exists(paths.Pref))
+                    {
+                        var pref = File.ReadAllText(paths.Pref, Encoding.UTF8);
+                        try { File.Copy(paths.Pref, paths.Pref + ".bak", true); } catch { }
+                        pref = SetJsonStr(pref, "accept_languages", accept, "intl");
+                        pref = SetJsonStr(pref, "selected_languages", accept, "intl");
+                        File.WriteAllText(paths.Pref, pref, new UTF8Encoding(false));
+                        log(paths.Name + " accept_languages = " + accept);
+                    }
 
-                if (File.Exists(paths.State))
-                {
-                    var state = File.ReadAllText(paths.State, Encoding.UTF8);
-                    if (httpOnly)
+                    if (File.Exists(paths.State))
                     {
-                        state = RemoveJsonStr(state, "app_locale");
-                        log("界面语言保持不变（只改 HTTP 头）");
+                        var state = File.ReadAllText(paths.State, Encoding.UTF8);
+                        if (httpOnly)
+                        {
+                            state = RemoveJsonStr(state, "app_locale");
+                            log(paths.Name + " 界面语言保持不变（只改 HTTP 头）");
+                        }
+                        else
+                        {
+                            state = SetJsonStr(state, "app_locale", lang, "intl");
+                            log(paths.Name + " 界面语言 → " + lang);
+                        }
+                        File.WriteAllText(paths.State, state, new UTF8Encoding(false));
                     }
-                    else
-                    {
-                        state = SetJsonStr(state, "app_locale", lang, "intl");
-                        log("界面语言 → " + lang);
-                    }
-                    File.WriteAllText(paths.State, state, new UTF8Encoding(false));
-                }
 
-                // 校验
-                if (File.Exists(paths.Pref))
-                {
-                    var check = GetJsonStr(File.ReadAllText(paths.Pref, Encoding.UTF8), "accept_languages");
-                    if (check != accept)
+                    // 校验：写进去的值必须读得回来
+                    if (File.Exists(paths.Pref))
                     {
-                        log("配置校验失败：期望 \"" + accept + "\"，实际 \"" + (check ?? "(空)") + "\"");
-                        return false;
+                        var check = GetJsonStr(File.ReadAllText(paths.Pref, Encoding.UTF8), "accept_languages");
+                        if (check != accept)
+                        {
+                            log(paths.Name + " 校验失败：期望 \"" + accept + "\"，实际 \"" + (check ?? "(空)") + "\"");
+                            continue;
+                        }
                     }
+                    anyOk = true;
                 }
-                return true;
+                catch (Exception ex)
+                {
+                    log("设置 " + paths.Name + " 语言失败: " + ex.Message);
+                }
             }
-            catch (Exception ex)
-            {
-                log("设置浏览器语言失败: " + ex.Message);
-                return false;
-            }
+            return anyOk;
         }
 
+        /// <summary>
+        /// 把浏览器语言恢复成「跟随系统」。
+        ///
+        /// **必须真删掉字段，不能写成空字符串。**
+        /// 空串在 Chrome 眼里是个显式值，界面上继续锁在上次设的语言 ——
+        /// 这就是 v4.9.0 之前「语言改不回来」的原因（详见 RemoveJsonStr 的注释）。
+        ///
+        /// 写完立刻读回校验，删不掉就明说，别假装成功。
+        /// </summary>
         public static void ClearBrowserLanguage(Action<string> log)
         {
-            var paths = GetBrowserPaths();
-            if (paths == null) return;
-            if (!StopBrowsers(log)) return;
-
-            try
+            var all = GetBrowserPaths();
+            if (all.Count == 0)
             {
-                if (File.Exists(paths.Pref))
-                {
-                    var pref = File.ReadAllText(paths.Pref, Encoding.UTF8);
-                    pref = RemoveJsonStr(pref, "accept_languages");
-                    pref = RemoveJsonStr(pref, "selected_languages");
-                    File.WriteAllText(paths.Pref, pref, new UTF8Encoding(false));
-                }
-                if (File.Exists(paths.State))
-                {
-                    var state = File.ReadAllText(paths.State, Encoding.UTF8);
-                    state = RemoveJsonStr(state, "app_locale");
-                    File.WriteAllText(paths.State, state, new UTF8Encoding(false));
-                }
-                log("浏览器语言已恢复跟随系统");
+                log("没找到 Chrome / Edge 配置");
+                return;
             }
-            catch (Exception ex)
+
+            if (!StopBrowsers(log))
             {
-                log("清除浏览器语言失败: " + ex.Message);
+                log("浏览器没能完全关闭 —— 现在改会被它退出时覆盖回去，先手动关掉浏览器再点一次");
+                return;
+            }
+
+            foreach (var paths in all)
+            {
+                try
+                {
+                    var before = "";
+
+                    if (File.Exists(paths.Pref))
+                    {
+                        var pref = File.ReadAllText(paths.Pref, Encoding.UTF8);
+                        var oldA = GetJsonStr(pref, "accept_languages");
+                        var oldS = GetJsonStr(pref, "selected_languages");
+                        if (!string.IsNullOrEmpty(oldA)) before += " accept_languages=\"" + oldA + "\"";
+                        if (!string.IsNullOrEmpty(oldS)) before += " selected_languages=\"" + oldS + "\"";
+                        try { File.Copy(paths.Pref, paths.Pref + ".bak", true); } catch { }
+
+                        // accept_languages 一定要清 —— 它直接决定浏览器发出去的
+                        // Accept-Language 请求头，是「网页按错的语言显示」的根因。
+                        pref = RemoveJsonStr(pref, "accept_languages");
+
+                        // selected_languages 只在**看起来是我们写的**时候才清。
+                        //
+                        // 判断依据：用户自己设置的列表通常会包含系统语言
+                        // （比如 zh-CN,en,en-GB,en-US），而我们写进去的是
+                        // 「<目标语言>,en-US,en」，不含系统语言。
+                        //
+                        // 踩过一次：无差别清掉把用户原本的 Edge 语言列表也删了 ——
+                        // 那不叫「恢复」，那是把人家的偏好弄丢。
+                        var osLang = System.Globalization.CultureInfo.InstalledUICulture.Name;
+                        var looksOurs = !string.IsNullOrEmpty(oldS) &&
+                                        (string.IsNullOrEmpty(osLang) ||
+                                         oldS.IndexOf(osLang, StringComparison.OrdinalIgnoreCase) < 0);
+                        if (looksOurs) pref = RemoveJsonStr(pref, "selected_languages");
+
+                        File.WriteAllText(paths.Pref, pref, new UTF8Encoding(false));
+                    }
+
+                    if (File.Exists(paths.State))
+                    {
+                        var state = File.ReadAllText(paths.State, Encoding.UTF8);
+                        var oldL = GetJsonStr(state, "app_locale");
+                        if (!string.IsNullOrEmpty(oldL)) before += " app_locale=\"" + oldL + "\"";
+                        try { File.Copy(paths.State, paths.State + ".bak", true); } catch { }
+
+                        state = RemoveJsonStr(state, "app_locale");
+                        File.WriteAllText(paths.State, state, new UTF8Encoding(false));
+                    }
+
+                    // 校验：该删的必须真的不在了。
+                    // 注意 selected_languages 可能被有意保留（见上面的 looksOurs），
+                    // 所以只校验本该删掉的那两个，外加「如果删了就必须真删掉」。
+                    var leftover = new List<string>();
+                    if (!FieldGone(paths.Pref, "accept_languages")) leftover.Add("accept_languages");
+                    if (!FieldGone(paths.State, "app_locale")) leftover.Add("app_locale");
+
+                    if (leftover.Count > 0)
+                    {
+                        log("★ " + paths.Name + " 没清干净，还剩 " + string.Join(" / ", leftover.ToArray()) +
+                            " —— 配置文件可能被占用，关掉浏览器后重试");
+                        continue;
+                    }
+
+                    log(paths.Name + " 语言已恢复跟随系统" +
+                        (before.Length > 0 ? "（原来：" + before.Trim() + "）" : ""));
+                }
+                catch (Exception ex)
+                {
+                    log("清除 " + paths.Name + " 语言失败: " + ex.Message);
+                }
             }
         }
 
@@ -2438,19 +2577,23 @@ namespace ClashSwitch
             }
             catch { }
 
-            // 浏览器语言
-            var paths = GetBrowserPaths();
-            if (paths != null)
+            // 浏览器语言（多个浏览器时取第一个有值的，用于状态栏显示）
+            var allBrowsers = GetBrowserPaths();
+            foreach (var paths in allBrowsers)
             {
                 try
                 {
-                    if (File.Exists(paths.Pref))
-                        s.BrowserLang = GetJsonStr(File.ReadAllText(paths.Pref, Encoding.UTF8), "accept_languages") ?? "(跟随系统)";
-                    if (File.Exists(paths.State))
-                        s.AppLocale = GetJsonStr(File.ReadAllText(paths.State, Encoding.UTF8), "app_locale") ?? "(跟随系统)";
+                    if (File.Exists(paths.Pref) && string.IsNullOrEmpty(s.BrowserLang))
+                        s.BrowserLang = GetJsonStr(File.ReadAllText(paths.Pref, Encoding.UTF8), "accept_languages");
+                    if (File.Exists(paths.State) && string.IsNullOrEmpty(s.AppLocale))
+                        s.AppLocale = GetJsonStr(File.ReadAllText(paths.State, Encoding.UTF8), "app_locale");
                 }
                 catch { }
             }
+            // 空字符串也要当成「跟随系统」显示 ——
+            // 老版本把字段清成了空串，那种状态不能显示成一个空白
+            if (string.IsNullOrEmpty(s.BrowserLang)) s.BrowserLang = "(跟随系统)";
+            if (string.IsNullOrEmpty(s.AppLocale)) s.AppLocale = "(跟随系统)";
 
             return s;
         }
@@ -2850,6 +2993,65 @@ namespace ClashSwitch
                     Environment.ExitCode = tr.Ok ? 0 : 1;
                     return;
                 }
+                if (a == "--lang-restore" || a == "--lang-status")
+                {
+                    TryAttachConsole();
+                    Core.Initialize();
+
+                    Console.WriteLine();
+                    Console.WriteLine("  浏览器语言现状：");
+                    foreach (var bp in Core.GetBrowserPaths())
+                    {
+                        Console.WriteLine("    " + bp.Name);
+                        try
+                        {
+                            if (File.Exists(bp.Pref))
+                            {
+                                var pre = File.ReadAllText(bp.Pref, Encoding.UTF8);
+                                var acc = Core.GetJsonStr(pre, "accept_languages");
+                                var sel = Core.GetJsonStr(pre, "selected_languages");
+                                Console.WriteLine("      accept_languages   = " + Core.Show(acc));
+                                Console.WriteLine("      selected_languages = " + Core.Show(sel));
+                            }
+                            if (File.Exists(bp.State))
+                            {
+                                var st2 = File.ReadAllText(bp.State, Encoding.UTF8);
+                                Console.WriteLine("      app_locale         = " + Core.Show(Core.GetJsonStr(st2, "app_locale")));
+                            }
+                        }
+                        catch (Exception ex) { Console.WriteLine("      读取失败: " + ex.Message); }
+                    }
+
+                    if (a == "--lang-status") { Environment.ExitCode = 0; return; }
+
+                    Console.WriteLine();
+                    Console.WriteLine("  恢复跟随系统…");
+                    Core.ClearBrowserLanguage(m => Console.WriteLine("    " + m));
+
+                    Console.WriteLine();
+                    Console.WriteLine("  复查：");
+                    // 判据要和 ClearBrowserLanguage 保持一致：
+                    // selected_languages 允许保留（用户自己的偏好），
+                    // 只要 accept_languages 和 app_locale 没了就算干净。
+                    var bad = 0;
+                    var osName = System.Globalization.CultureInfo.InstalledUICulture.Name;
+                    foreach (var bp in Core.GetBrowserPaths())
+                    {
+                        var a1 = Core.FieldGone(bp.Pref, "accept_languages");
+                        var l1 = Core.FieldGone(bp.State, "app_locale");
+
+                        var sel = Core.GetJsonStr(Core.SafeRead(bp.Pref), "selected_languages");
+                        var s1 = string.IsNullOrEmpty(sel) ||
+                                 (!string.IsNullOrEmpty(osName) &&
+                                  sel.IndexOf(osName, StringComparison.OrdinalIgnoreCase) >= 0);
+
+                        Console.WriteLine("    " + bp.Name + ": 干净 = " + ((a1 && s1 && l1) ? "是" : "否") +
+                            (string.IsNullOrEmpty(sel) ? "" : "（保留用户语言列表 \"" + sel + "\"）"));
+                        if (!(a1 && s1 && l1)) bad++;
+                    }
+                    Environment.ExitCode = bad == 0 ? 0 : 1;
+                    return;
+                }
                 if (a == "--scamalytics")
                 {
                     TryAttachConsole();
@@ -2940,7 +3142,9 @@ namespace ClashSwitch
                     Console.WriteLine("  ClashSwitch.exe --ip-risk [ip] 查询 IP 风险画像（机房/住宅/VPN/Tor，含 Scamalytics 交叉验证）");
                     Console.WriteLine("  ClashSwitch.exe --scamalytics [ip]  只查 Scamalytics 欺诈分（第二数据源）");
                     Console.WriteLine("  ClashSwitch.exe --node-test    \u8282\u70b9\u4f53\u68c0\uff1a\u7528\u914d\u7f6e\u6587\u4ef6\u91cc\u7684\u51ed\u636e\u9010\u6761\u5b9e\u6d4b\u51fa\u53e3 IP\uff08\u4e0d\u78b0\u4f60\u7684 Clash\uff09");
-                    Console.WriteLine("  ClashSwitch.exe --node-scan    节点体检：逐条实测出口 IP，给出该用哪条（需 Clash 开外部控制器）");
+                    Console.WriteLine("  ClashSwitch.exe --node-scan    节点体检：逐条实测出口 IP，给出该用哪条");
+                    Console.WriteLine("  ClashSwitch.exe --lang-status  查看浏览器语言当前是什么");
+                    Console.WriteLine("  ClashSwitch.exe --lang-restore 浏览器语言恢复「跟随系统」（会先关浏览器）");
                     Console.WriteLine("  ClashSwitch.exe --claude-exit  探测 Claude 实际出口（含 IPv6）");
                     Console.WriteLine("  ClashSwitch.exe --ipv6 [status|off|on] [all|global]");
                     Console.WriteLine("                                 查看 / 关闭 / 恢复 IPv6");
