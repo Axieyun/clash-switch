@@ -1,0 +1,35 @@
+﻿# 编译产物
+dist/
+obj/
+bin/
+*.pdb
+*.exe
+
+# 例外：第三方安装包备份（见 downloads/README.md 的版权说明）
+!downloads/*.exe
+
+# 自检输出
+selftest.txt
+ClashSwitch-selftest.txt
+
+# 备份文件
+*.bak
+*.bak-*
+*.bak.*
+
+# 临时文件
+*.tmp
+*.log
+.temp/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc

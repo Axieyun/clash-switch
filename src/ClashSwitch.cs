@@ -1,0 +1,3219 @@
+﻿// Clash 一键切换 —— 中文 GUI 版
+//
+// 编译：见 build.ps1（用 Windows 自带的 csc.exe，无需安装任何东西）
+// 依赖：仅 .NET Framework 4.x（Windows 10/11 自带）
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.NetworkInformation;
+using System.Security.Principal;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace ClashSwitch
+{
+    // =====================================================================
+    // 数据模型
+    // =====================================================================
+
+    public class ExitInfo
+    {
+        public bool Ok;
+        public string Ip = "";
+        public string Country = "";
+        public string City = "";
+        public string Timezone = "";
+        public string Source = "";
+        public string Reason = "";
+        public string Detail = "";
+        public string Hint = "";
+        public long IpMs;    // 取 IP 阶段耗时
+        public long GeoMs;   // 查地理位置阶段耗时
+    }
+
+    public enum SwitchMode { Proxy, Local }
+
+    public class SwitchOptions
+    {
+        public bool SkipTimezone;
+        public bool SkipLanguage;
+        public bool LangHttpOnly;
+        public bool SkipRestart;
+        public string ManualCountry;
+    }
+
+    // =====================================================================
+    // 核心逻辑
+    // =====================================================================
+
+    public static class Core
+    {
+        public static string ClashExe;
+        public static string ConfigDir;
+        public static string SppPath;
+        public static string ProfileDir;
+
+        // 复用同一个 Serializer 实例。原来 3 处各 new 一个，
+        // MaxJsonLength 都要设一遍，改的时候容易漏。
+        static readonly JavaScriptSerializer JsonSer =
+            new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+
+        public static readonly string[] DnsEncrypted = { "tls://1.1.1.1", "tls://8.8.8.8", "tls://1.0.0.1", "tls://8.8.4.4" };
+        public static readonly string[] DnsDomestic = { "223.5.5.5", "119.29.29.29" };
+        public static readonly string[] DnsBootstrap = { "223.5.5.5", "119.29.29.29" };
+
+        // ---------------- 时区映射（170 条） ----------------
+        // 初始化：探测路径
+        // =================================================================
+        public static void Initialize(Action<string> log = null)
+        {
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+
+            ServicePointManager.DefaultConnectionLimit = 16;
+
+            LoadSettings();
+
+            ClashExe = FindClashExe();
+            ConfigDir = FindConfigDir();
+            if (ConfigDir != null)
+            {
+                SppPath = Path.Combine(ConfigDir, "shared_preferences.json");
+                ProfileDir = Path.Combine(ConfigDir, "profiles");
+            }
+
+            // ClashConfig 是独立类，路径要显式同步过去，
+            // 否则它的 Mutate/TryRead 会以为「找不到配置文件」。
+            ClashConfig.SppPath = SppPath;
+            if (log != null)
+            {
+                log("Clash 程序: " + (ClashExe ?? "未找到"));
+                log("配置目录:   " + (ConfigDir ?? "未找到"));
+            }
+        }
+
+        // 找 Clash 客户端 exe。
+        //
+        // 原来写成三层嵌套（进程 -> 路径 -> 注册表），每层各套一个 try，
+        // 嵌套 10 层。改成「先收集候选，再线性探测」，每层只有一个守卫。
+        public static string FindClashExe()
+        {
+            return FromProcess() ?? FromKnownPaths() ?? FromRegistry();
+        }
+
+        static string FromProcess()
+        {
+            var names = new[] { "MyClash", "clash-verge", "Clash for Windows",
+                                "clash", "mihomo-party", "ClashMetaForWindows" };
+            foreach (var name in names)
+            {
+                foreach (var p in SafeProcs(name))
+                {
+                    try
+                    {
+                        var path = p.MainModule.FileName;
+                        if (File.Exists(path)) return path;
+                    }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
+            }
+            return null;
+        }
+
+        static System.Diagnostics.Process[] SafeProcs(string name)
+        {
+            try { return System.Diagnostics.Process.GetProcessesByName(name); }
+            catch { return new System.Diagnostics.Process[0]; }
+        }
+
+        static string FromKnownPaths()
+        {
+            var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
+            var candidates = new[]
+            {
+                @"D:\Clash\Clash Plus\MyClash.exe",
+                Path.Combine(local, @"Programs\clash-verge\Clash Verge.exe"),
+                Path.Combine(pf, @"Clash Verge\Clash Verge.exe"),
+                Path.Combine(pf86, @"Clash Verge\Clash Verge.exe"),
+                Path.Combine(pf, @"Clash for Windows\Clash for Windows.exe"),
+                Path.Combine(local, @"Programs\mihomo-party\Mihomo Party.exe"),
+            };
+
+            foreach (var c in candidates)
+                if (File.Exists(c)) return c;
+            return null;
+        }
+
+        static string FromRegistry()
+        {
+            var subs = new[]
+            {
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            };
+
+            foreach (var root in new[] { Registry.LocalMachine, Registry.CurrentUser })
+            {
+                foreach (var sub in subs)
+                {
+                    var hit = ScanUninstall(root, sub);
+                    if (hit != null) return hit;
+                }
+            }
+            return null;
+        }
+
+        static string ScanUninstall(RegistryKey root, string sub)
+        {
+            RegistryKey key = null;
+            try { key = root.OpenSubKey(sub); }
+            catch { return null; }
+            if (key == null) return null;
+
+            try
+            {
+                foreach (var name in key.GetSubKeyNames())
+                {
+                    var hit = CheckApp(root, sub + "\\" + name);
+                    if (hit != null) return hit;
+                }
+            }
+            catch { }
+            finally { key.Close(); }
+
+            return null;
+        }
+
+        static string CheckApp(RegistryKey root, string path)
+        {
+            RegistryKey app = null;
+            try { app = root.OpenSubKey(path); }
+            catch { return null; }
+            if (app == null) return null;
+
+            try
+            {
+                var display = app.GetValue("DisplayName") as string;
+                if (display == null) return null;
+                if (!Regex.IsMatch(display, "Clash|Mihomo", RegexOptions.IgnoreCase)) return null;
+
+                foreach (var field in new[] { "DisplayIcon", "InstallLocation" })
+                {
+                    var v = app.GetValue(field) as string;
+                    if (string.IsNullOrEmpty(v)) continue;
+
+                    var m = Regex.Match(v, "^\"?([^\",]+\\.exe)");
+                    if (!m.Success) continue;
+
+                    var exe = m.Groups[1].Value.Trim('"');
+                    if (File.Exists(exe)) return exe;
+                }
+            }
+            catch { }
+            finally { app.Close(); }
+
+            return null;
+        }
+
+        public static string FindConfigDir()
+        {
+            var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            var candidates = new[]
+            {
+                Path.Combine(appData, "Clash Plus", "Clash Plus"),
+                Path.Combine(appData, "clash-verge"),
+                Path.Combine(appData, "io.github.clash-verge-rev.clash-verge-rev"),
+                Path.Combine(appData, "mihomo-party"),
+                Path.Combine(appData, "Clash for Windows"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "clash"),
+            };
+            foreach (var c in candidates)
+            {
+                if (Directory.Exists(c)) return c;
+            }
+            return null;
+        }
+
+        public static bool IsElevated()
+        {
+            try
+            {
+                var id = WindowsIdentity.GetCurrent();
+                var pr = new WindowsPrincipal(id);
+                return pr.IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        // =================================================================
+        // 设置持久化（目前只有一项：是否隐藏出口 IP）
+        // =================================================================
+        public static bool HideExitIp;
+        public static WebRtcMode WebRtcSetting = WebRtcMode.DisableNonProxiedUdp;
+        public static bool WatchEnabled;
+
+        /// <summary>巡查发现可修复的问题时自动修（限频，不会反复折腾）</summary>
+        public static bool AutoHealEnabled = true;
+
+        /// <summary>启动时后台跑一次 DNS 泄露 + IP 画像检测</summary>
+        public static bool StartupCheck = true;
+        public static int WatchIntervalIndex = 1;   // 0=30秒 1=1分钟 2=5分钟 3=15分钟
+        public static string ThemeName = "dark";
+
+        static string SettingsPath()
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "ClashSwitch");
+            return Path.Combine(dir, "settings.ini");
+        }
+
+        public const string Version = "4.6.0";
+
+        // 查 GitHub 最新 release。失败静默 —— 网络不通不该打扰用户。
+        public static async Task<string> GetLatestVersionAsync()
+        {
+            try
+            {
+                var json = await Task.Run(() => HttpGet(
+                    "https://api.github.com/repos/Axieyun/clash-switch/releases/latest", 5000));
+                var m = Regex.Match(json, @"""tag_name""\s*:\s*""v?([^""]+)""");
+                return m.Success ? m.Groups[1].Value : null;
+            }
+            catch { return null; }
+        }
+
+        // 版本号数值比较。字符串比较会把 1.2.0 判成比 1.3.0 新。
+        public static int CompareVersion(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) && string.IsNullOrEmpty(b)) return 0;
+            if (string.IsNullOrEmpty(a)) return -1;
+            if (string.IsNullOrEmpty(b)) return 1;
+
+            var pa = a.TrimStart('v', 'V').Split('.');
+            var pb = b.TrimStart('v', 'V').Split('.');
+
+            for (int i = 0; i < Math.Max(pa.Length, pb.Length); i++)
+            {
+                int va = 0, vb = 0;
+                if (i < pa.Length) int.TryParse(pa[i], out va);
+                if (i < pb.Length) int.TryParse(pb[i], out vb);
+                if (va != vb) return va > vb ? 1 : -1;
+            }
+            return 0;
+        }
+
+        public static void LoadSettings()
+        {
+            try
+            {
+                var p = SettingsPath();
+                if (!File.Exists(p)) return;
+                foreach (var line in File.ReadAllLines(p, Encoding.UTF8))
+                {
+                    var i = line.IndexOf('=');
+                    if (i <= 0) continue;
+                    var k = line.Substring(0, i).Trim();
+                    var v = line.Substring(i + 1).Trim();
+                    if (k == "hide_exit_ip")
+                        HideExitIp = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                    else if (k == "webrtc_mode")
+                        WebRtcSetting = ValueToWebRtcMode(v);
+                    else if (k == "watch_enabled")
+                        WatchEnabled = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                    else if (k == "auto_heal")
+                        AutoHealEnabled = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                    else if (k == "startup_check")
+                        StartupCheck = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                    else if (k == "watch_interval")
+                    {
+                        int iv;
+                        if (int.TryParse(v, out iv) && iv >= 0 && iv <= 3) WatchIntervalIndex = iv;
+                    }
+                    else if (k == "theme")
+                    {
+                        ThemeName = (v == "light") ? "light" : "dark";
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static bool SaveSettings()
+        {
+            try
+            {
+                var p = SettingsPath();
+                var dir = Path.GetDirectoryName(p);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+
+                var sb = new StringBuilder();
+                sb.AppendLine("hide_exit_ip=" + (HideExitIp ? "1" : "0"));
+                sb.AppendLine("webrtc_mode=" + (WebRtcModeToValue(WebRtcSetting) ?? ""));
+                sb.AppendLine("watch_enabled=" + (WatchEnabled ? "1" : "0"));
+                sb.AppendLine("auto_heal=" + (AutoHealEnabled ? "1" : "0"));
+                sb.AppendLine("startup_check=" + (StartupCheck ? "1" : "0"));
+                sb.AppendLine("watch_interval=" + WatchIntervalIndex);
+                sb.AppendLine("theme=" + ThemeName);
+                File.WriteAllText(p, sb.ToString(), new UTF8Encoding(false));
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 按用户设置决定是否遮住出口 IP。
+        ///
+        /// 隐藏时用 Util.MaskIp（保留前两段）而不是全打星 ——
+        /// 全打星会让人分不清「日本 54.x」和「美国 3.x」，
+        /// 排查时反而要看日志。
+        /// </summary>
+        public static string MaskIp(string ip)
+        {
+            if (string.IsNullOrEmpty(ip)) return "";
+            if (!HideExitIp) return ip;
+            return Util.MaskIp(ip);
+        }
+
+        // =================================================================
+        // 出口信息探测（7 个 IP 源 + 6 个地理源）
+        // =================================================================
+        // -----------------------------------------------------------------
+        // 出口探测
+        //
+        // 关键优化：多数地理 API 支持「不带 IP」查询，会返回你自己这个请求的
+        // IP + 归属地。所以一次请求就能拿到两样东西，不用先查 IP 再查封位置。
+        //
+        // 实测（2026-12-06，国内直连）：
+        //   分两段串行 —— 取 IP 3534 ms + 查位置 551 ms = 4085 ms
+        //   合并成一次并发 —— 约 1 秒
+        // 原因是 7 个 IP 源同时做 TLS 握手抢带宽，反而比单次请求慢得多。
+        // -----------------------------------------------------------------
+
+        /// <summary>
+        /// 把用户输入的国家规整成两位大写代码。
+        /// 接受 "jp" / "JP" / " jp " / "Japan"（取前两位）。
+        /// 无法识别时返回 null —— 调用方当作「没指定」处理。
+        /// </summary>
+        static string NormalizeCountry(string input)
+        {
+            if (string.IsNullOrEmpty(input)) return null;
+            var s = input.Trim();
+            if (s.Length < 2) return null;
+
+            var cc = s.Substring(0, 2).ToUpperInvariant();
+            return Util.ReCountryCode.IsMatch(cc) ? cc : null;
+        }
+
+        public static ExitInfo GetExitInfo(string manualIp = null, string manualCountry = null)
+        {
+            var result = new ExitInfo();
+            var sw = Stopwatch.StartNew();
+
+            // ---- 手动指定国家：只查 IP，不查地理 ----
+            //
+            // 校验输入：原来直接 ToUpper()，用户输入 "japan" 会变成 "JAPAN"，
+            // 后续 TzForCountry / CountryLang 都查不到，静默降级成「未知」。
+            // 现在只接受两位字母，其它一律当作没指定。
+            var manualCc = NormalizeCountry(manualCountry);
+            if (manualCc != null)
+            {
+                result.Ip = string.IsNullOrEmpty(manualIp) ? QueryIpOnly() : manualIp;
+                result.IpMs = sw.ElapsedMilliseconds;
+                result.Ok = true;
+                result.Country = manualCc;
+                result.City = "?";
+                result.Timezone = Data.TzForCountry(manualCc) ?? "";
+                result.Source = "手动指定";
+                return result;
+            }
+
+            // ---- 首选：Claude 实际出口 ----
+            //
+            // 为什么先问 Claude 自己，而不是 ipinfo/ip-api：
+            // Claude 走自己的线路，可能和通用出口完全不同。实测过：
+            //   通用出口（IPv4）  203.0.113.45        → 日本东京
+            //   Claude 出口（IPv6）2406:da14:6d9:7d00:… → 韩国仁川
+            // 只看通用出口就会得出「时区语言都对了」的结论，
+            // 但网页一测就报不对 —— 因为网页看的是 Claude 那条线路。
+            //
+            // 注意整个降级链有 12 秒总预算（见下方 BUDGET_MS），
+            // 每一层都要检查剩余预算，用完就跳过后面的层。
+            const int BUDGET_MS = 12000;
+
+            if (string.IsNullOrEmpty(manualIp) && sw.ElapsedMilliseconds < BUDGET_MS)
+            {
+                try
+                {
+                    var ce = ClaudeExit.Run();
+                    if (!string.IsNullOrEmpty(ce.Ip) && !string.IsNullOrEmpty(ce.EffectiveCountry))
+                    {
+                        result.Ip = ce.Ip;
+                        result.IpMs = sw.ElapsedMilliseconds;
+                        result.Ok = true;
+                        result.Country = ce.EffectiveCountry.ToUpperInvariant();
+                        result.City = string.IsNullOrEmpty(ce.GeoCity) ? ce.Colo : ce.GeoCity;
+                        result.Timezone = "";
+                        result.Source = "Claude 出口";
+
+                        // 时区按国家推
+                        var tz = Data.TzForCountry(result.Country);
+                        if (!string.IsNullOrEmpty(tz)) result.Timezone = tz;
+
+                        return result;
+                    }
+                }
+                catch { }
+            }
+
+            // ---- 降级链 ----
+            //
+            // 整个链（Claude 出口 → 合并查询 → 分段查）共享 12 秒预算。
+            //
+            // 原来是各层各有超时，串行叠加后实测 37 秒：
+            //   ClaudeExit  10s + QueryCombined  6.5s + QueryIpOnly  10.5s ≈ 27s
+            //   加上每层的等待循环，实际到 37 秒。
+            //
+            // 现在每层进入前都检查剩余预算，用完了就跳到「取不到」直接返回。
+            // 用户能接受的最长等待约 12 秒，再长说明网络真不通，
+            // 早点报错比让界面转圈更有用。
+
+            var remain = BUDGET_MS - (int)sw.ElapsedMilliseconds;
+
+            // ---- 次选：一次请求拿 IP + 位置 ----
+            if (remain > 3000)
+            {
+                var combined = QueryCombined(manualIp, sw, Math.Min(remain, 6000));
+                if (combined != null) return combined;
+            }
+
+            // ---- 兜底：分段查 ----
+            remain = BUDGET_MS - (int)sw.ElapsedMilliseconds;
+            var ip = manualIp ?? QueryIpOnly(Math.Max(1500, Math.Min(remain, 5000)));
+            result.IpMs = sw.ElapsedMilliseconds;
+            if (string.IsNullOrEmpty(ip))
+            {
+                result.Ok = false;
+                result.Reason = "取不到出口 IP";
+                result.Detail = "所有 IP 源都失败";
+                result.Hint = "代理没开？或者网络不通。可以手动指定国家。";
+                return result;
+            }
+            result.Ip = ip;
+
+            var geo = QueryGeo(ip);
+            result.GeoMs = sw.ElapsedMilliseconds - result.IpMs;
+            if (geo != null)
+            {
+                geo.IpMs = result.IpMs;
+                geo.GeoMs = result.GeoMs;
+                return geo;
+            }
+
+            result.Ok = false;
+            result.Reason = "取到 IP 但查不到地理位置";
+            result.Detail = "所有地理源都失败";
+            result.Hint = "可以手动指定国家代码（如 JP / US / DE）";
+            return result;
+        }
+
+        // 从字典里按多个候选键名找 IP 字段
+        // 以下三个原来各是一个方法，逻辑都是「遍历候选 key 取第一个非空值」。
+        // 合并成 Util.FirstOf 后只保留语义上的包装，避免调用点到处写 key 数组。
+
+        static string ExtractIp(Dictionary<string, object> obj)
+        {
+            var v = Util.FirstOf(obj, "ip", "query", "ipAddress", "ip_address", "IPv4");
+            return Util.IsIp(v) ? v : null;
+        }
+
+        static string ExtractTz(Dictionary<string, object> obj)
+        {
+            var rawTz = GetVal(obj, "timezone");
+            if (rawTz is string) return (string)rawTz;
+            var nested = rawTz as Dictionary<string, object>;
+            if (nested != null) return Util.FirstOf(nested, "id");
+            return Util.FirstOf(obj, "timeZone", "time_zone");
+        }
+
+        static string ExtractCountry(Dictionary<string, object> obj)
+        {
+            var v = Util.FirstOf(obj, "country_code", "countryCode", "country_code2", "country");
+            return (v != null && Util.ReCountryCode.IsMatch(v)) ? v.ToUpperInvariant() : null;
+        }
+
+        static string ExtractCity(Dictionary<string, object> obj)
+        {
+            return Util.FirstOf(obj, "city", "region", "region_name", "regionName") ?? "?";
+        }
+
+        // 一次请求同时拿 IP 和位置。成功返回 ExitInfo，全失败返回 null。
+        static ExitInfo QueryCombined(string knownIp, Stopwatch sw, int budgetMs = 6000)
+        {
+            // 带已知 IP 时就不该走这条路（要查的是指定 IP，不是自己）
+            bool self = string.IsNullOrEmpty(knownIp);
+
+            var sources = new[]
+            {
+                new { Name = "ipinfo.io", Url = self ? "https://ipinfo.io/json" : "https://ipinfo.io/" + knownIp + "/json" },
+                new { Name = "ipwho.is",  Url = self ? "https://ipwho.is/" : "https://ipwho.is/" + knownIp },
+                new { Name = "ip-api",    Url = self
+                        ? "http://ip-api.com/json/?fields=status,country,countryCode,city,timezone,query"
+                        : "http://ip-api.com/json/" + knownIp + "?fields=status,country,countryCode,city,timezone,query" },
+                new { Name = "geojs",     Url = self
+                        ? "https://get.geojs.io/v1/ip/geo.json"
+                        : "https://get.geojs.io/v1/ip/geo/" + knownIp + ".json" },
+                new { Name = "ipapi.co",  Url = self ? "https://ipapi.co/json/" : "https://ipapi.co/" + knownIp + "/json/" },
+            };
+
+            var hits = new List<ExitInfo>();
+            var gate = new object();
+            var errs = new System.Collections.Concurrent.ConcurrentBag<string>();
+
+            var tasks = sources.Select(src => Task.Run(() =>
+            {
+                try
+                {
+                    var json = HttpGet(src.Url, Math.Min(5000, Math.Max(1500, budgetMs)));
+                    var ser = JsonSer;
+                    Dictionary<string, object> obj;
+                    try { obj = ser.Deserialize<Dictionary<string, object>>(json); }
+                    catch { errs.Add(src.Name + ": JSON 解析失败"); return; }
+                    if (obj == null) { errs.Add(src.Name + ": 空响应"); return; }
+
+                    var status = GetStr(obj, "status");
+                    if (!string.IsNullOrEmpty(status) && status != "success")
+                    {
+                        errs.Add(src.Name + ": status=" + status);
+                        return;
+                    }
+
+                    var ipGot = knownIp;
+                    if (string.IsNullOrEmpty(ipGot)) ipGot = ExtractIp(obj);
+                    var cc = ExtractCountry(obj);
+                    var tz = ExtractTz(obj);
+
+                    if (string.IsNullOrEmpty(ipGot)) { errs.Add(src.Name + ": 无 IP"); return; }
+                    if (string.IsNullOrEmpty(cc) && string.IsNullOrEmpty(tz))
+                    {
+                        errs.Add(src.Name + ": 无地理字段");
+                        return;
+                    }
+
+                    lock (gate)
+                    {
+                        hits.Add(new ExitInfo
+                        {
+                            Ok = true,
+                            Ip = ipGot,
+                            Country = cc ?? "",
+                            City = ExtractCity(obj),
+                            Timezone = tz ?? "",
+                            Source = src.Name,
+                        });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    var msg = ex.Message;
+                    if (msg.Contains("429")) errs.Add(src.Name + ": 429 限流");
+                    else if (msg.Contains("403")) errs.Add(src.Name + ": 403 拒绝");
+                    else errs.Add(src.Name + ": " + Truncate(msg, 30));
+                }
+            })).ToArray();
+
+            // ---- 等结果 ----
+            //
+            // 原来这里「拿到第一个就返回」，有三个问题：
+            //
+            //   1. 返回的可能是个残废结果
+            //      5 个源并发，最快回来的也许只有 IP 没有国家，
+            //      于是时区语言对齐到了错误地区。
+            //
+            //   2. 不等其它 Task 完成就 return，它们还在后台跑
+            //      持续巡查每 30 秒调一次，会累积大量后台请求。
+            //
+            //   3. best.IpMs = 0 之后又赋值，前两行是死代码。
+            //
+            // 现在的策略：最多等 1.5 秒收集结果，然后挑质量最好的。
+            // 质量排序：有时区 > 有国家 > 有城市，同分取先到的。
+            var deadline = Math.Min(1500, budgetMs / 2);
+            for (int waited = 0; waited < deadline; waited += 50)
+            {
+                lock (gate)
+                {
+                    // 收到「完整结果」（有时区+国家）就不必再等了
+                    if (hits.Any(h => !string.IsNullOrEmpty(h.Timezone) &&
+                                      !string.IsNullOrEmpty(h.Country)))
+                        break;
+                }
+                Thread.Sleep(50);
+            }
+
+            ExitInfo result;
+            lock (gate)
+            {
+                if (hits.Count == 0) return null;
+
+                result = hits
+                    .OrderByDescending(h => Score(h))
+                    .First();
+            }
+
+            // 让剩余 Task 自然结束（HTTP 有 5s 超时，不会永久挂着）。
+            // 不 Wait —— 主流程不该为后台探测阻塞。
+            result.IpMs = sw.ElapsedMilliseconds;
+            result.GeoMs = 0;
+            return result;
+        }
+
+        /// <summary>给探测结果打分，用于挑最优。字段越全分越高。</summary>
+        static int Score(ExitInfo h)
+        {
+            if (h == null) return -1;
+            int s = 0;
+            if (!string.IsNullOrEmpty(h.Ip)) s += 4;
+            if (!string.IsNullOrEmpty(h.Country)) s += 2;
+            if (!string.IsNullOrEmpty(h.Timezone)) s += 2;
+            if (!string.IsNullOrEmpty(h.City) && h.City != "?") s += 1;
+            return s;
+        }
+
+        // 只查 IP
+        public static string QueryIpOnly(int budgetMs = 5500)
+        {
+            var sources = new[]
+            {
+                "https://icanhazip.com",
+                "https://ipinfo.io/ip",
+                "https://api.ip.sb/ip",
+                "https://ifconfig.me/ip",
+                "https://checkip.amazonaws.com",
+                "https://api.ipify.org",
+            };
+
+            var hit = new string[1];
+            var tasks = sources.Select(url => Task.Run(() =>
+            {
+                if (Volatile.Read(ref hit[0]) != null) return;
+                try
+                {
+                    var raw = HttpGet(url, Math.Min(5000, Math.Max(1500, budgetMs))).Trim();
+                    // 用 Util.IsIp 而不是只匹配 IPv4 ——
+                    // 纯 IPv6 环境下（比如只有 Teredo / 原生 v6），
+                    // 原来的 IPv4-only 正则会永远返回 null，
+                    // 导致「取不到出口 IP」的假故障。
+                    if (Util.IsIp(raw))
+                        Interlocked.CompareExchange(ref hit[0], raw, null);
+                }
+                catch { }
+            })).ToArray();
+
+            for (int waited = 0; waited < budgetMs && hit[0] == null; waited += 80)
+                Thread.Sleep(80);
+
+            return hit[0];
+        }
+
+        // 只查地理位置
+        static ExitInfo QueryGeo(string ip)
+        {
+            var sources = new[]
+            {
+                new { Name = "ip-api",    Url = "http://ip-api.com/json/" + ip + "?fields=status,country,countryCode,city,timezone" },
+                new { Name = "ipwho.is",  Url = "https://ipwho.is/" + ip },
+                new { Name = "geojs",     Url = "https://get.geojs.io/v1/ip/geo/" + ip + ".json" },
+                new { Name = "ipinfo.io", Url = "https://ipinfo.io/" + ip + "/json" },
+            };
+
+            var hits = new List<ExitInfo>();
+            var gate = new object();
+
+            var tasks = sources.Select(src => Task.Run(() =>
+            {
+                try
+                {
+                    var json = HttpGet(src.Url, 5000);
+                    var ser = JsonSer;
+                    var obj = ser.Deserialize<Dictionary<string, object>>(json);
+                    if (obj == null) return;
+
+                    var status = GetStr(obj, "status");
+                    if (!string.IsNullOrEmpty(status) && status != "success") return;
+
+                    var cc = ExtractCountry(obj);
+                    var tz = ExtractTz(obj);
+                    if (string.IsNullOrEmpty(cc) && string.IsNullOrEmpty(tz)) return;
+
+                    lock (gate)
+                    {
+                        hits.Add(new ExitInfo
+                        {
+                            Ok = true,
+                            Ip = ip,
+                            Country = cc ?? "",
+                            City = ExtractCity(obj),
+                            Timezone = tz ?? "",
+                            Source = src.Name,
+                        });
+                    }
+                }
+                catch { }
+            })).ToArray();
+
+            for (int waited = 0; waited < 5200; waited += 80)
+            {
+                lock (gate)
+                {
+                    if (hits.Count > 0)
+                        return hits.OrderByDescending(h => string.IsNullOrEmpty(h.Timezone) ? 0 : 1).First();
+                }
+                Thread.Sleep(80);
+            }
+            return null;
+        }
+
+
+        static object GetVal(Dictionary<string, object> obj, string key)
+        {
+            if (obj == null) return null;
+            object v;
+            return obj.TryGetValue(key, out v) ? v : null;
+        }
+
+        static string GetStr(Dictionary<string, object> obj, string key)
+        {
+            var v = GetVal(obj, key);
+            if (v == null) return null;
+            var s = v as string;
+            return s;
+        }
+
+        // JavaScriptSerializer 在泛型与非泛型模式下，JSON 数组会变成不同类型：
+        //   DeserializeObject  -> object[]
+        //   Deserialize<Dict>  -> List<object> / ArrayList
+        // 所以不能写 `as object[]`，必须按 IEnumerable 统一处理。
+        public static string[] ToStrArray(object v)
+        {
+            if (v == null) return null;
+            var s = v as string;
+            if (s != null) return new[] { s };
+            var ie = v as System.Collections.IEnumerable;
+            if (ie == null) return null;
+            var list = new List<string>();
+            foreach (var item in ie)
+                list.Add(item == null ? "" : item.ToString());
+            return list.ToArray();
+        }
+
+        public static Dictionary<string, object> AsDict(object v)
+        {
+            return v as Dictionary<string, object>;
+        }
+
+        static bool TryReadClashSections(out Dictionary<string, object> dns,
+                                         out Dictionary<string, object> tun,
+                                         out string error)
+        {
+            dns = null;
+            tun = null;
+
+            Dictionary<string, object> outer, inner;
+            if (!TryReadClashDoc(out outer, out inner, out error)) return false;
+
+            object ccRaw;
+            if (!inner.TryGetValue("patchClashConfig", out ccRaw))
+            {
+                error = "没有 patchClashConfig";
+                return false;
+            }
+            var cc = AsDict(ccRaw);
+            if (cc == null) { error = "patchClashConfig 不是对象"; return false; }
+
+            object d, t;
+            if (cc.TryGetValue("dns", out d)) dns = AsDict(d);
+            if (cc.TryGetValue("tun", out t)) tun = AsDict(t);
+            return true;
+        }
+        // 转发到 ClashConfig，保留旧调用点
+        static bool TryReadClashDoc(out Dictionary<string, object> outer,
+                                    out Dictionary<string, object> inner,
+                                    out string error)
+        {
+            return ClashConfig.TryRead(out outer, out inner, out error);
+        }
+
+        // HttpWebRequest 默认走 WebRequest.DefaultWebProxy，而后者在 IE 设置里启用了
+        // 「自动检测设置」时会去试 WPAD，白白等 2~5 秒。
+        // 实测：PowerShell 的 Invoke-WebRequest 从 ipinfo 拿 IP 只要 813ms，
+        // 而默认配置的 HttpWebRequest 要 5 秒以上 —— 就是这个自动探测。
+        //
+        // 所以这里自己读注册表：有代理就用，没有就明确直连，不做自动探测。
+        static IWebProxy _cachedProxy;
+        static bool _proxyResolved;
+
+        public static IWebProxy GetExplicitProxy()
+        {
+            if (_proxyResolved) return _cachedProxy;
+            _proxyResolved = true;
+
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                {
+                    if (key != null)
+                    {
+                        var enable = key.GetValue("ProxyEnable");
+                        var server = key.GetValue("ProxyServer") as string;
+
+                        if (enable != null && ToIntSafe(enable) != 0 && !string.IsNullOrEmpty(server))
+                        {
+                            // 单协议形式 127.0.0.1:7877
+                            // 多协议形式 http=..;https=.. —— 这种交给 WebProxy 自己解析
+                            _cachedProxy = new WebProxy("http://" + server);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return _cachedProxy;   // null 表示直连
+        }
+
+
+        public static string HttpGet(string url, int timeoutMs)
+        {
+            return HttpGet(url, timeoutMs, false);
+        }
+
+        /// <summary>
+        /// GET 一个 URL，带**硬超时**。
+        ///
+        /// ## 为什么需要硬超时
+        ///
+        /// `HttpWebRequest.Timeout` 只作用于「连上之后等响应」的阶段，
+        /// **不覆盖 DNS 解析，也不覆盖 TLS 握手**。
+        ///
+        /// 实测证据（2026-12-09）：
+        ///   请求 https://claude.ai/cdn-cgi/trace，Timeout 设 8000ms
+        ///   实际耗时 30576 ms（30.5 秒）
+        ///   原因是 claude.ai 的 DNS 解析卡住了，Timeout 完全没生效
+        ///
+        /// 这个 30 秒把整个「出口探测」拖到 37 秒，用户以为程序卡死了。
+        ///
+        /// ## 解决方式
+        ///
+        /// 把请求包在 Task 里，用 Wait(timeout) 控制总时长。
+        /// 超时后不等那个 Task（它会在后台自己超时结束），直接抛异常返回。
+        ///
+        /// 代价：极端情况下会留下一个僵尸 Task 在后台跑完。
+        /// 但比起让界面卡 30 秒，这个代价可以接受 ——
+        /// 而且 DNS 解析最终会自己超时结束。
+        ///
+        /// forceV6 = true 时只走 IPv6（BindIPEndPointDelegate 强制绑 v6），
+        /// 用于「IPv6 到底通不通」这类判断 —— 不能让它悄悄回落到 IPv4。
+        /// </summary>
+        public static string HttpGet(string url, int timeoutMs, bool forceV6)
+        {
+            return HttpGet(url, timeoutMs, forceV6, null);
+        }
+
+        /// <summary>
+        /// 同上，但可以指定 User-Agent。
+        ///
+        /// 只有 Scamalytics 这种风控站点用得到 —— 它们现在允许 curl 默认 UA，
+        /// 但随时可能加规则。带一个浏览器 UA 成本是 0，少一类未来故障。
+        /// </summary>
+        public static string HttpGet(string url, int timeoutMs, bool forceV6, string userAgent)
+        {
+            // ---- 用系统 curl.exe，不用 .NET 的 HTTP 栈 ----
+            //
+            // ## 为什么放弃 .NET（重要）
+            //
+            // 这个决定是三次实测迭代逼出来的：
+            //
+            //   HttpWebRequest.Timeout = 8000  → 实际 30576ms
+            //   HttpClient.Timeout     = 3000  → 实际 30702ms
+            //   Task 硬超时                    → 请求被放弃，但进程退不掉（32s→78s）
+            //   Thread 硬超时（IsBackground）   → 请求能放弃，但底层 DNS 仍阻塞进程
+            //
+            // 根因：Clash 开了 fake-ip，claude.ai 被解析成 198.18.0.38（假 IP）。
+            // .NET 的 HTTP 栈连这个假 IP 时会**卡在系统 DNS/连接层 30 秒**，
+            // 而同一时刻 curl 只要 1.4 秒 —— 说明是 .NET 与 fake-ip+TUN
+            // 的组合不兼容，不是网络问题。
+            //
+            // curl.exe 是 Windows 10 1803+ 自带的（C:\Windows\System32\curl.exe），
+            // 走 WinHTTP/OpenSSL，和浏览器同一套，能正确处理 fake-ip。
+            // 而且它是独立进程，超时直接杀掉进程，不留任何后台线程。
+            //
+            // ## 参数
+            //
+            //   --max-time        总超时（秒，最小 1）
+            //   --connect-timeout 连接超时
+            //   -sS               安静但显示错误
+            //   -L                跟随重定向
+            //   --compressed      自动解压
+            //   -6                forceV6 时强制 IPv6
+            var curl = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.System), "curl.exe");
+
+            if (!File.Exists(curl))
+                throw new WebException("找不到 curl.exe（需要 Windows 10 1803+）");
+
+            var args = new StringBuilder();
+            args.Append("-sS -L --compressed ");
+            args.Append("--max-time ").Append(Math.Max(1, (timeoutMs + 999) / 1000)).Append(' ');
+            args.Append("--connect-timeout ").Append(Math.Max(1, timeoutMs / 1000)).Append(' ');
+            if (forceV6) args.Append("-6 ");
+            if (!string.IsNullOrEmpty(userAgent))
+                args.Append("-A \"").Append(userAgent.Replace("\"", "'")).Append("\" ");
+            args.Append('"').Append(url.Replace("\"", "\\\"")).Append('"');
+
+            var output = Util.Run(curl, args.ToString(), timeoutMs + 1500);
+
+            // curl 出错时会输出到 stderr 且 stdout 为空。
+            // Util.Run 把两个流合并了，所以「输出为空」就能判断失败。
+            if (string.IsNullOrEmpty(output))
+                throw new WebException("请求失败（curl 无输出）: " + url);
+
+            // curl 的常见错误信息，转成更明确的异常
+            if (output.StartsWith("curl: ("))
+                throw new WebException(Util.Truncate(output.Trim(), 100));
+
+            return output;
+        }
+
+        /// <summary>
+        /// 发任意 HTTP 方法。目前只有 Clash 的控制接口用得到（PUT /proxies/{group}）。
+        ///
+        /// body 先写临时文件再用 `--data-binary @文件` 传，**不拼到命令行里** ——
+        /// 节点名大量带中文、空格和各种符号，JSON 里还有引号，
+        /// 走命令行参数的转义规则（PowerShell/cmd 各一套）出问题极难排查。
+        /// </summary>
+        public static string HttpSend(string method, string url, string body, string bearer, int timeoutMs)
+        {
+            var curl = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.System), "curl.exe");
+            if (!File.Exists(curl))
+                throw new WebException("找不到 curl.exe（需要 Windows 10 1803+）");
+
+            var args = new StringBuilder();
+            args.Append("-sS --compressed ");
+            args.Append("--max-time ").Append(Math.Max(1, (timeoutMs + 999) / 1000)).Append(' ');
+            args.Append("--connect-timeout ").Append(Math.Max(1, timeoutMs / 1000)).Append(' ');
+            if (!string.IsNullOrEmpty(method) && method != "GET")
+                args.Append("-X ").Append(method).Append(' ');
+            if (!string.IsNullOrEmpty(bearer))
+                args.Append("-H \"Authorization: Bearer ").Append(bearer).Append("\" ");
+
+            string tmp = null;
+            try
+            {
+                if (body != null)
+                {
+                    tmp = Path.Combine(Path.GetTempPath(), "cs-http-" + Guid.NewGuid().ToString("N") + ".json");
+                    File.WriteAllText(tmp, body, new UTF8Encoding(false));
+                    args.Append("-H \"Content-Type: application/json\" ");
+                    args.Append("--data-binary @\"").Append(tmp).Append("\" ");
+                }
+                args.Append('"').Append(url.Replace("\"", "\\\"")).Append('"');
+
+                var output = Util.Run(curl, args.ToString(), timeoutMs + 1500);
+                if (output != null && output.StartsWith("curl: ("))
+                    throw new WebException(Util.Truncate(output.Trim(), 100));
+                return output;
+            }
+            finally
+            {
+                if (tmp != null) { try { File.Delete(tmp); } catch { } }
+            }
+        }
+
+        // 注册表值可能是 string / int / long / byte[]，Convert 遇到不认识的就抛
+        static int ToIntSafe(object v)
+        {
+            if (v == null) return 0;
+            if (v is int) return (int)v;
+            if (v is long) return (int)(long)v;
+            if (v is bool) return (bool)v ? 1 : 0;
+            int r;
+            return int.TryParse(Convert.ToString(v), out r) ? r : 0;
+        }
+
+        static string Truncate(string s, int n)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Length <= n ? s : s.Substring(0, n) + "…";
+        }
+
+        public static bool WriteClashConfig(SwitchMode mode, Action<string> log)
+        {
+            var proxy = mode == SwitchMode.Proxy;
+
+            var ok = ClashConfig.Mutate(inner =>
+            {
+                var dns = ClashConfig.Section(inner, "dns");
+                var tun = ClashConfig.Section(inner, "tun");
+
+                tun["enable"] = proxy;
+                if (proxy)
+                {
+                    tun["stack"] = "gvisor";
+                    tun["auto-route"] = true;
+                }
+
+                dns["nameserver"] = proxy ? DnsEncrypted : DnsDomestic;
+                dns["proxy-server-nameserver"] = proxy
+                    ? (DnsEncrypted.Length >= 2 ? new[] { DnsEncrypted[0], DnsEncrypted[1] } : DnsEncrypted)
+                    : DnsDomestic;
+                dns["fallback"] = new string[0];
+                dns["default-nameserver"] = DnsBootstrap;
+                dns["ipv6"] = false;
+
+                if (proxy)
+                {
+                    dns["nameserver-policy"] = new Dictionary<string, object>
+                    {
+                        { "+.internal.crop.com", "10.0.0.1" }
+                    };
+                    dns["fallback-filter"] = new Dictionary<string, object>
+                    {
+                        { "ipcidr", new[] { "240.0.0.0/4", "0.0.0.0/32" } }
+                    };
+                    dns["respect-rules"] = true;
+                }
+                else
+                {
+                    dns.Remove("nameserver-policy");
+                    dns.Remove("respect-rules");
+                    dns["fallback-filter"] = new Dictionary<string, object>
+                    {
+                        { "geoip", true },
+                        { "geoip-code", "CN" },
+                        { "ipcidr", new[] { "240.0.0.0/4" } }
+                    };
+                }
+                return true;
+            }, log);
+
+            if (ok) log("Clash 配置已写入（" + (proxy ? "proxy" : "local") + "）");
+            return ok;
+        }
+
+        // =================================================================
+        // 系统时区
+        // =================================================================
+        // WebRTC 防泄漏
+        //
+        // 问题：WebRTC 的 STUN 请求会绕过系统代理/TUN，直接走物理网卡，
+        // 把本机的**内网 IP**（甚至公网 IP）暴露给网页。检测站能据此
+        // 看出你真实的网络环境。
+        //
+        // 解法：给 Chrome / Edge 下发企业策略 WebRtcIPHandling。
+        // 策略写在注册表里，浏览器启动时读取，优先级高于所有设置和扩展。
+        //
+        // 官方文档：https://chromeenterprise.google/policies/#WebRtcIPHandling
+        // 注册表位置：Software\Policies\Google\Chrome\WebRtcIPHandling
+        //
+        // 三个可选值：
+        //   default                    使用所有可用网卡（默认，会泄漏）
+        //   default_public_interface_only  只用公网接口（挡住内网 IP）
+        //   disable_non_proxied_udp    禁用非代理 UDP（最严格）
+        //
+        // 注意：disable_non_proxied_udp 会让 WebRTC 只走 TCP 或代理 UDP。
+        // 某些视频会议/网页通话会因此连不上，所以做成可切换档位。
+        // =================================================================
+
+        public enum WebRtcMode
+        {
+            Off,                    // 不设策略（跟随浏览器默认）
+            PublicOnly,             // default_public_interface_only
+            DefaultPublicAndPrivate,// default_public_and_private_interfaces
+            Default,                // default（显式恢复默认）
+            DisableNonProxiedUdp,   // disable_non_proxied_udp（最严格，已实测有效）
+        }
+
+        public const string WebRtcPolicyName = "WebRtcIPHandling";
+
+        static readonly string[] ChromiumPolicyRoots =
+        {
+            @"Software\Policies\Google\Chrome",
+            @"Software\Policies\Microsoft\Edge",
+            @"Software\Policies\Chromium",
+            @"Software\Policies\BraveSoftware\Brave",
+            @"Software\Policies\Vivaldi",
+            @"Software\Policies\Opera Software\Opera",
+        };
+
+        public static string WebRtcModeToValue(WebRtcMode mode)
+        {
+            switch (mode)
+            {
+                case WebRtcMode.PublicOnly: return "default_public_interface_only";
+                case WebRtcMode.DefaultPublicAndPrivate: return "default_public_and_private_interfaces";
+                case WebRtcMode.Default: return "default";
+                case WebRtcMode.DisableNonProxiedUdp: return "disable_non_proxied_udp";
+                default: return null;   // Off = 删除策略值
+            }
+        }
+
+        public static WebRtcMode ValueToWebRtcMode(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return WebRtcMode.Off;
+            if (value.Equals("disable_non_proxied_udp", StringComparison.OrdinalIgnoreCase))
+                return WebRtcMode.DisableNonProxiedUdp;
+            if (value.Equals("default_public_interface_only", StringComparison.OrdinalIgnoreCase))
+                return WebRtcMode.PublicOnly;
+            if (value.Equals("default_public_and_private_interfaces", StringComparison.OrdinalIgnoreCase))
+                return WebRtcMode.DefaultPublicAndPrivate;
+            if (value.Equals("default", StringComparison.OrdinalIgnoreCase))
+                return WebRtcMode.Default;
+            return WebRtcMode.Off;
+        }
+
+        // 每档的说明文字（给悬浮提示用）
+        public static string WebRtcModeDescription(WebRtcMode mode)
+        {
+            switch (mode)
+            {
+                case WebRtcMode.Off:
+                    return "不写任何策略，浏览器用内置默认值。\n" +
+                           "实测：会暴露真实公网 IP（srflx），代理下等于泄漏。";
+                case WebRtcMode.Default:
+                    return "显式写入 default。行为与「不设策略」基本相同，\n" +
+                           "但会在 chrome://policy 里显示为已配置。\n" +
+                           "仅用于确认策略通道畅通。";
+                case WebRtcMode.PublicOnly:
+                    return "default_public_interface_only\n" +
+                           "只使用连接公网的那个接口，不使用内网接口。\n" +
+                           "能挡住内网 IP，但公网 IP 仍可能通过 STUN 暴露。";
+                case WebRtcMode.DefaultPublicAndPrivate:
+                    return "default_public_and_private_interfaces\n" +
+                           "公网和内网接口都使用 —— 最宽松的一档。\n" +
+                           "几乎等于不设防，仅供对照测试。";
+                case WebRtcMode.DisableNonProxiedUdp:
+                    return "disable_non_proxied_udp（推荐）\n" +
+                           "禁止 WebRTC 发出未经代理的 UDP。\n" +
+                           "实测：ICE candidate 从 6 条降到 0 条，公网 IP 不再暴露。\n" +
+                           "副作用：少数网页视频通话可能连不上（需 UDP 打洞）。";
+                default:
+                    return "";
+            }
+        }
+
+        // 下拉框顺序对应的档位（必须与 BuildUI 里的 Items 一致）
+        public static readonly WebRtcMode[] WebRtcModeOrder =
+        {
+            WebRtcMode.Off,
+            WebRtcMode.Default,
+            WebRtcMode.PublicOnly,
+            WebRtcMode.DefaultPublicAndPrivate,
+            WebRtcMode.DisableNonProxiedUdp,
+        };
+
+        public static int WebRtcModeToIndex(WebRtcMode mode)
+        {
+            for (int i = 0; i < WebRtcModeOrder.Length; i++)
+                if (WebRtcModeOrder[i] == mode) return i;
+            return 0;
+        }
+
+        // 推荐档位（默认选中）
+
+        // 读当前生效的 WebRTC 策略（取第一个有值的浏览器）
+
+        // 应用 WebRTC 策略到所有已安装的 Chromium 浏览器
+        public static bool ApplyWebRtcPolicy(WebRtcMode mode, Action<string> log)
+        {
+            if (!Core.IsElevated())
+            {
+                log("设置 WebRTC 策略需要管理员权限（要写 HKLM）");
+                log("请右键 → 以管理员身份运行");
+                return false;
+            }
+
+            var value = WebRtcModeToValue(mode);
+            var applied = new List<string>();
+            var failed = new List<string>();
+
+            foreach (var root in ChromiumPolicyRoots)
+            {
+                try
+                {
+                    var full = @"HKEY_LOCAL_MACHINE\" + root;
+                    if (value == null)
+                    {
+                        // 关闭：删掉这个值，保留其它策略
+                        using (var key = Registry.LocalMachine.OpenSubKey(root, true))
+                        {
+                            if (key != null && key.GetValue(WebRtcPolicyName) != null)
+                            {
+                                key.DeleteValue(WebRtcPolicyName, false);
+                                applied.Add("删除 " + ShortBrowserName(root));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        using (var key = Registry.LocalMachine.CreateSubKey(root))
+                        {
+                            if (key == null) { failed.Add(ShortBrowserName(root)); continue; }
+                            key.SetValue(WebRtcPolicyName, value, RegistryValueKind.String);
+                            applied.Add(ShortBrowserName(root));
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    failed.Add(ShortBrowserName(root) + "(" + Truncate(ex.Message, 30) + ")");
+                }
+            }
+
+            if (value == null)
+            {
+                log("WebRTC 策略已移除 —— 浏览器恢复默认（会泄漏内网 IP）");
+            }
+            else
+            {
+                log("WebRTC 策略 → " + value);
+                log("  已写入: " + (applied.Count > 0 ? string.Join(", ", applied.ToArray()) : "(无)"));
+            }
+            if (failed.Count > 0)
+                log("  写入失败: " + string.Join(", ", failed.ToArray()));
+
+            log("  提示：浏览器需要完全退出再打开才生效");
+            return failed.Count == 0;
+        }
+
+        static string ShortBrowserName(string policyRoot)
+        {
+            if (policyRoot.Contains("Google")) return "Chrome";
+            if (policyRoot.Contains("Edge")) return "Edge";
+            if (policyRoot.Contains("Chromium")) return "Chromium";
+            if (policyRoot.Contains("Brave")) return "Brave";
+            if (policyRoot.Contains("Vivaldi")) return "Vivaldi";
+            if (policyRoot.Contains("Opera")) return "Opera";
+            return policyRoot;
+        }
+
+        // 探测 WebRTC 是否真的被挡住。
+        // 原理：用 Chrome 无头模式打开一个本地页面，页面里创建 RTCPeerConnection
+        // 并收集 ICE candidate，把结果打印出来。如果只看到 mDNS 或公网代理 IP，
+        // 说明内网 IP 没泄漏。
+        // 探测 WebRTC 是否泄漏。
+        //
+        // 判定标准与 ip.net.coffee/webrtc 一致：
+        //   把 STUN 拿到的公网 IP（srflx）和代理出口 IP 对比，不一致就是泄漏。
+        //
+        // 实现要点：不能用 --dump-dom，因为 --virtual-time-budget 会让 ICE 收集
+        // 提前结束，拿到空结果。改用 --remote-debugging-port + 轮询 document.title，
+        // 等 ICE 真正收集完再读。
+
+        // 分析探针返回的原始字符串，输出结论
+
+
+
+        public static string FindChromeExe()
+        {
+            var candidates = new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Google\Chrome\Application\chrome.exe"),
+            };
+            foreach (var c in candidates)
+                if (File.Exists(c)) return c;
+            return null;
+        }
+
+
+        // =================================================================
+        // 巡查监控
+        //
+        // 每 N 秒检查一次关键状态，发现「应该正常但其实不正常」就报警。
+        // 主要盯这几种情况：
+        //   1. 配置说 TUN 开着，网卡却不存在（内核没重载）
+        //   2. TUN 和系统代理都关了（完全直连）
+        //   3. 出口 IP 变成中国大陆（代理断了）
+        //   4. 系统时区和出口时区不一致
+        //   5. 浏览器语言和出口国家不一致
+        //
+        // 监控本身不做修改，只报告。要修得点对应按钮 —— 避免它半夜自己改配置。
+        // =================================================================
+
+        public class WatchAlert
+        {
+            public string Key;      // 去重用
+            public string Message;  // 给用户看的
+            public bool Critical;   // true=红色，false=黄色
+        }
+
+        public static List<WatchAlert> WatchCheck(StatusInfo s, ExitInfo exit, SwitchMode expected)
+        {
+            var alerts = new List<WatchAlert>();
+            if (s == null) return alerts;
+
+            // 1. TUN 配置开着但网卡不在
+            if (s.TunConfigEnabled && !s.TunAdapterExists)
+            {
+                alerts.Add(new WatchAlert
+                {
+                    Key = "tun-missing",
+                    Critical = true,
+                    Message = "TUN 配置为开启但网卡不存在 —— Clash 需要重启",
+                });
+            }
+
+            // 2. 完全直连
+            if (!s.TunAdapterExists && !s.ProxyEnabled)
+            {
+                alerts.Add(new WatchAlert
+                {
+                    Key = "no-proxy",
+                    Critical = true,
+                    Message = "TUN 和系统代理都关闭 —— 当前全部直连",
+                });
+            }
+
+            // 3. 出口在中国大陆
+            if (exit != null && exit.Ok && string.Equals(exit.Country, "CN", StringComparison.OrdinalIgnoreCase))
+            {
+                alerts.Add(new WatchAlert
+                {
+                    Key = "exit-cn",
+                    Critical = true,
+                    Message = "出口 IP 在中国大陆（" + exit.City + "）—— 代理没生效",
+                });
+            }
+
+            // 4. 时区和出口不一致（只在 proxy 模式下检查）
+            if (expected == SwitchMode.Proxy && exit != null && exit.Ok && !string.IsNullOrEmpty(exit.Timezone))
+            {
+                string wantWin;
+                if (Data.TzMap.TryGetValue(exit.Timezone, out wantWin))
+                {
+                    var current = TimeZoneInfo.Local.Id;
+                    if (current != wantWin)
+                    {
+                        alerts.Add(new WatchAlert
+                        {
+                            Key = "tz-mismatch",
+                            Critical = false,
+                            Message = "系统时区 " + current + " 与出口 " + exit.Timezone + " 不一致",
+                        });
+                    }
+                }
+            }
+
+            // 5. 浏览器语言和出口国家不一致
+            if (expected == SwitchMode.Proxy && exit != null && exit.Ok && !string.IsNullOrEmpty(exit.Country))
+            {
+                string wantLang;
+                if (Data.CountryLang.TryGetValue(exit.Country, out wantLang))
+                {
+                    var st = GetStatus();
+                    if (!string.IsNullOrEmpty(st.BrowserLang))
+                    {
+                        var langParts = st.BrowserLang.Split(',');                        var first = langParts.Length > 0 ? langParts[0].Trim() : "";
+                        if (!first.Equals(wantLang, StringComparison.OrdinalIgnoreCase))
+                        {
+                            alerts.Add(new WatchAlert
+                            {
+                                Key = "lang-mismatch",
+                                Critical = false,
+                                Message = "浏览器语言 " + first + " 与出口国家 " + exit.Country + "（应 " + wantLang + "）不一致",
+                            });
+                        }
+                    }
+                }
+            }
+
+            return alerts;
+        }
+
+        // =================================================================
+        // 单项还原
+        //
+        // 全部还原会重启 Clash、改时区、改语言，动静很大。
+        // 有时只想单独修一样（比如只把时区改回北京），所以拆成独立操作。
+        // =================================================================
+
+        public enum RestoreTarget
+        {
+            Timezone,       // 时区恢复北京
+            Language,       // 浏览器语言恢复跟随系统
+            WebRtc,         // WebRTC 策略移除
+            Dns,            // Clash DNS 恢复国内
+            Tun,            // 关闭 TUN
+            Proxy,          // 关闭系统代理
+        }
+
+        public static string RestoreTargetName(RestoreTarget t)
+        {
+            switch (t)
+            {
+                case RestoreTarget.Timezone: return "系统时区恢复北京";
+                case RestoreTarget.Language: return "浏览器语言恢复跟随系统";
+                case RestoreTarget.WebRtc: return "移除 WebRTC 防泄漏策略";
+                case RestoreTarget.Dns: return "Clash DNS 恢复国内";
+                case RestoreTarget.Tun: return "关闭 TUN";
+                case RestoreTarget.Proxy: return "关闭系统代理";
+                default: return t.ToString();
+            }
+        }
+        public static bool RestoreSingle(RestoreTarget target, Action<string> log)
+        {
+            switch (target)
+            {
+                case RestoreTarget.Timezone:
+                    log("还原系统时区 → 北京");
+                    return SetSystemTimezone("Asia/Shanghai", log);
+
+                case RestoreTarget.Language:
+                    log("还原浏览器语言 → 跟随系统");
+                    ClearBrowserLanguage(log);
+                    return true;
+
+                case RestoreTarget.WebRtc:
+                    log("移除 WebRTC 防泄漏策略");
+                    return ApplyWebRtcPolicy(WebRtcMode.Off, log);
+
+                case RestoreTarget.Dns:
+                    log("还原 Clash DNS → 国内");
+                    return WriteClashConfig(SwitchMode.Local, log);
+
+                case RestoreTarget.Tun:
+                    log("关闭 TUN");
+                    return SetTunOnly(false, log);
+
+                case RestoreTarget.Proxy:
+                    log("关闭系统代理");
+                    return SetSystemProxy(false, log);
+
+                default:
+                    log("未知的还原目标");
+                    return false;
+            }
+        }
+
+        public static bool SetTunOnly(bool enable, Action<string> log)
+        {
+            var ok = ClashConfig.Mutate(inner =>
+            {
+                var tun = ClashConfig.Section(inner, "tun");
+                tun["enable"] = enable;
+                if (enable && !tun.ContainsKey("stack")) tun["stack"] = "gvisor";
+                return true;
+            }, log);
+
+            if (ok)
+            {
+                log("  TUN → " + (enable ? "开启" : "关闭"));
+                log("  （需要重启 Clash 才生效）");
+            }
+            return ok;
+        }
+
+        // 开关系统代理（WinINET）
+        public static bool SetSystemProxy(bool enable, Action<string> log)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Internet Settings", true))
+                {
+                    if (key == null)
+                    {
+                        log("打不开 Internet Settings 注册表项");
+                        return false;
+                    }
+
+                    if (enable)
+                    {
+                        // 从 Clash 配置里找端口，找不到用 7877（Clash Plus 默认）
+                        var port = FindClashMixedPort();
+                        var server = "127.0.0.1:" + port;
+                        key.SetValue("ProxyServer", server, RegistryValueKind.String);
+                        key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
+                        log("  系统代理 → " + server);
+                    }
+                    else
+                    {
+                        key.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
+                        log("  系统代理 → 关闭");
+                    }
+                }
+
+                // 通知系统设置已变（否则部分程序不刷新）
+                RefreshWinInet();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                log("改系统代理失败: " + ex.Message);
+                return false;
+            }
+        }
+
+        // 从 Clash 配置里找 mixed-port，找不到返回默认值
+        public static int FindClashMixedPort()
+        {
+            try
+            {
+                Dictionary<string, object> outer, inner;
+                string err;
+                if (TryReadClashDoc(out outer, out inner, out err))
+                {
+                    foreach (var k in new[] { "mixed-port", "port", "socks-port" })
+                    {
+                        object v;
+                        if (inner.TryGetValue(k, out v) && v != null)
+                        {
+                            int p;
+                            if (int.TryParse(v.ToString(), out p) && p > 0 && p < 65536) return p;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return 7877;
+        }
+
+        [System.Runtime.InteropServices.DllImport("wininet.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+        static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
+
+        static void RefreshWinInet()
+        {
+            try
+            {
+                const int INTERNET_OPTION_SETTINGS_CHANGED = 39;
+                const int INTERNET_OPTION_REFRESH = 37;
+                InternetSetOption(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+                InternetSetOption(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+            }
+            catch { }
+        }
+
+
+        // =================================================================
+        public static bool SetSystemTimezone(string iana, Action<string> log)
+        {
+            if (string.IsNullOrEmpty(iana))
+            {
+                log("没有时区信息，跳过");
+                return false;
+            }
+
+            string winId = null;
+            string source = "映射表";
+
+            string mapped;
+            if (Data.TzMap.TryGetValue(iana, out mapped)) winId = mapped;
+            else
+            {
+                // .NET 直接识别（Win11 / .NET 6+）
+                try
+                {
+                    var tzi = TimeZoneInfo.FindSystemTimeZoneById(iana);
+                    winId = tzi.Id;
+                    source = "系统直接识别";
+                }
+                catch { }
+            }
+
+            if (string.IsNullOrEmpty(winId))
+            {
+                log("时区 " + iana + " 无法映射到 Windows 时区");
+                return false;
+            }
+
+            var current = TimeZoneInfo.Local.Id;
+            if (current == winId)
+            {
+                log("系统时区已是 " + winId + "，无需修改");
+                return true;
+            }
+
+            if (!Core.IsElevated())
+            {
+                log("改时区需要管理员权限（" + current + " → " + winId + "）");
+                return false;
+            }
+
+            // 校验 winId 是不是系统真认识 —— 映射表可能有笔误。
+            // 提前查一次，比让 tzutil 失败后报错更清楚。
+            try { TimeZoneInfo.FindSystemTimeZoneById(winId); }
+            catch
+            {
+                log("Windows 时区 " + winId + " 不存在（映射表可能有误）");
+                return false;
+            }
+
+            // 用 Util.Run 而不是手搓 ProcessStartInfo：
+            // 原来重定向了 stdout 和 stderr，但只在失败时读 stderr、从不读 stdout。
+            // tzutil 如果输出超过管道缓冲区（约 4KB），父进程会等子进程退出，
+            // 而子进程在等缓冲区腾空 —— 双向死锁，只能靠 15 秒超时兜底。
+            var output = Util.Run("tzutil.exe", "/s \"" + winId + "\"", 15000);
+            if (!string.IsNullOrEmpty(output) && output.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                log("tzutil 失败: " + Truncate(output, 80));
+                return false;
+            }
+
+            // 验证真的改了 —— tzutil 返回 0 也可能没生效（权限不足时静默失败）
+            var after = TimeZoneInfo.Local.Id;
+            if (!string.Equals(after, winId, StringComparison.OrdinalIgnoreCase))
+            {
+                log("时区未生效（仍是 " + after + "）—— 可能需要重启，或权限不足");
+                return false;
+            }
+
+            log("时区 → " + winId + "  [" + iana + " / " + source + "]");
+            return true;
+        }
+
+        // =================================================================
+        // 浏览器语言
+        // =================================================================
+        class BrowserPaths
+        {
+            public string Name;
+            public string Pref;
+            public string State;
+        }
+
+        static BrowserPaths GetBrowserPaths()
+        {
+            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var list = new[]
+            {
+                new BrowserPaths
+                {
+                    Name = "Chrome",
+                    Pref = Path.Combine(local, @"Google\Chrome\User Data\Default\Preferences"),
+                    State = Path.Combine(local, @"Google\Chrome\User Data\Local State")
+                },
+                new BrowserPaths
+                {
+                    Name = "Edge",
+                    Pref = Path.Combine(local, @"Microsoft\Edge\User Data\Default\Preferences"),
+                    State = Path.Combine(local, @"Microsoft\Edge\User Data\Local State")
+                },
+            };
+            foreach (var b in list)
+            {
+                if (File.Exists(b.Pref) || File.Exists(b.State)) return b;
+            }
+            return null;
+        }
+
+        // 从 JSON 文本里读字符串字段（不解析整个文件，避免 234KB 往返风险）
+        static string GetJsonStr(string json, string name)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            var m = Regex.Match(json, "\"" + Regex.Escape(name) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+            if (!m.Success) return null;
+            return Regex.Unescape(m.Groups[1].Value);
+        }
+
+        static string SetJsonStr(string json, string name, string value, string container)
+        {
+            var fieldRe = "\"" + Regex.Escape(name) + "\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"";
+            var escValue = value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+            var newField = "\"" + name + "\":\"" + escValue + "\"";
+
+            if (Regex.IsMatch(json, fieldRe))
+                return new Regex(fieldRe).Replace(json, newField.Replace("$", "$$"), 1);
+
+            var containerRe = "\"" + Regex.Escape(container) + "\"\\s*:\\s*\\{";
+            var cm = Regex.Match(json, containerRe);
+            if (!cm.Success)
+            {
+                var idx = json.LastIndexOf('}');
+                if (idx < 0) return json;
+                return json.Substring(0, idx) + ",\"" + container + "\":{" + newField + "}" + json.Substring(idx);
+            }
+
+            var at = cm.Index + cm.Length;
+            var rest = json.Substring(at).TrimStart();
+            var sep = rest.StartsWith("}") ? "" : ",";
+            return json.Substring(0, at) + newField + sep + json.Substring(at);
+        }
+
+        static string RemoveJsonStr(string json, string name)
+        {
+            var fieldRe = "\"" + Regex.Escape(name) + "\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"";
+            if (!Regex.IsMatch(json, fieldRe)) return json;
+
+            var after = new Regex("(" + fieldRe + "\\s*,\\s*)").Replace(json, "", 1);
+            if (after != json) return after;
+            after = new Regex("(,\\s*" + fieldRe + ")").Replace(json, "", 1);
+            if (after != json) return after;
+            return new Regex(fieldRe).Replace(json, "\"" + name + "\":\"\"", 1);
+        }
+
+        /// <summary>
+        /// 关闭 Chrome / Edge。
+        ///
+        /// 原来的实现直接 p.Kill()，会丢失用户未保存的表单、
+        /// 正在播放的视频、未提交的编辑。改配置不该这么粗暴。
+        ///
+        /// 现在的策略：
+        ///   1. 先发 CloseMainWindow()（相当于点右上角 X，浏览器会自己保存状态）
+        ///   2. 等 3 秒
+        ///   3. 还没退的才 Kill（通常是后台常驻进程，没有用户数据）
+        ///
+        /// 这样正常情况都能优雅退出，只有卡死的进程才强杀。
+        /// </summary>
+        public static bool StopBrowsers(Action<string> log)
+        {
+            var names = new[] { "chrome", "msedge" };
+            var procs = new List<Process>();
+            foreach (var n in names)
+            {
+                try { procs.AddRange(Process.GetProcessesByName(n)); } catch { }
+            }
+            if (procs.Count == 0) return true;
+
+            log("关闭浏览器（" + procs.Count + " 个进程）…");
+
+            // 第一步：优雅关闭（只对有主窗口的进程有效）
+            foreach (var p in procs)
+            {
+                try
+                {
+                    if (!p.HasExited && p.MainWindowHandle != IntPtr.Zero)
+                        p.CloseMainWindow();
+                }
+                catch { }
+            }
+
+            // 第二步：等最多 3 秒
+            WaitAllGone(names, 3000);
+
+            // 第三步：剩下的强杀（后台进程，无用户数据）
+            var left = CountAlive(names);
+            if (left > 0)
+            {
+                foreach (var p in procs)
+                {
+                    try { if (!p.HasExited) p.Kill(); }
+                    catch { }
+                }
+                WaitAllGone(names, 5000);
+            }
+
+            var alive = CountAlive(names);
+            foreach (var p in procs) { try { p.Dispose(); } catch { } }
+
+            if (alive > 0)
+            {
+                log("还有 " + alive + " 个浏览器进程没关掉");
+                return false;
+            }
+            return true;
+        }
+
+        static int CountAlive(string[] names)
+        {
+            int n = 0;
+            foreach (var name in names)
+            {
+                try { n += Process.GetProcessesByName(name).Length; }
+                catch { }
+            }
+            return n;
+        }
+
+        static void WaitAllGone(string[] names, int timeoutMs)
+        {
+            for (int waited = 0; waited < timeoutMs; waited += 200)
+            {
+                if (CountAlive(names) == 0) return;
+                Thread.Sleep(200);
+            }
+        }
+
+        public static bool SetBrowserLanguage(string lang, bool httpOnly, Action<string> log)
+        {
+            var paths = GetBrowserPaths();
+            if (paths == null)
+            {
+                log("没找到 Chrome / Edge 配置，跳过");
+                return false;
+            }
+
+            if (!StopBrowsers(log))
+            {
+                log("浏览器没能完全关闭，改了会被覆盖");
+                return false;
+            }
+
+            // accept_languages 只写纯语言代码，浏览器自己算 q 值
+            string accept;
+            if (lang.Contains("-")) accept = lang + ",en";
+            else accept = lang + ",en-US,en";
+            if (lang == "en-US") accept = "en-US,en";
+            if (lang == "en") accept = "en";
+
+            try
+            {
+                if (File.Exists(paths.Pref))
+                {
+                    var pref = File.ReadAllText(paths.Pref, Encoding.UTF8);
+                    try { File.Copy(paths.Pref, paths.Pref + ".bak", true); } catch { }
+                    pref = SetJsonStr(pref, "accept_languages", accept, "intl");
+                    pref = SetJsonStr(pref, "selected_languages", accept, "intl");
+                    File.WriteAllText(paths.Pref, pref, new UTF8Encoding(false));
+                    log("Preferences.accept_languages = " + accept);
+                }
+
+                if (File.Exists(paths.State))
+                {
+                    var state = File.ReadAllText(paths.State, Encoding.UTF8);
+                    if (httpOnly)
+                    {
+                        state = RemoveJsonStr(state, "app_locale");
+                        log("界面语言保持不变（只改 HTTP 头）");
+                    }
+                    else
+                    {
+                        state = SetJsonStr(state, "app_locale", lang, "intl");
+                        log("界面语言 → " + lang);
+                    }
+                    File.WriteAllText(paths.State, state, new UTF8Encoding(false));
+                }
+
+                // 校验
+                if (File.Exists(paths.Pref))
+                {
+                    var check = GetJsonStr(File.ReadAllText(paths.Pref, Encoding.UTF8), "accept_languages");
+                    if (check != accept)
+                    {
+                        log("配置校验失败：期望 \"" + accept + "\"，实际 \"" + (check ?? "(空)") + "\"");
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                log("设置浏览器语言失败: " + ex.Message);
+                return false;
+            }
+        }
+
+        public static void ClearBrowserLanguage(Action<string> log)
+        {
+            var paths = GetBrowserPaths();
+            if (paths == null) return;
+            if (!StopBrowsers(log)) return;
+
+            try
+            {
+                if (File.Exists(paths.Pref))
+                {
+                    var pref = File.ReadAllText(paths.Pref, Encoding.UTF8);
+                    pref = RemoveJsonStr(pref, "accept_languages");
+                    pref = RemoveJsonStr(pref, "selected_languages");
+                    File.WriteAllText(paths.Pref, pref, new UTF8Encoding(false));
+                }
+                if (File.Exists(paths.State))
+                {
+                    var state = File.ReadAllText(paths.State, Encoding.UTF8);
+                    state = RemoveJsonStr(state, "app_locale");
+                    File.WriteAllText(paths.State, state, new UTF8Encoding(false));
+                }
+                log("浏览器语言已恢复跟随系统");
+            }
+            catch (Exception ex)
+            {
+                log("清除浏览器语言失败: " + ex.Message);
+            }
+        }
+
+        // =================================================================
+        // 系统网络（网卡 DNS / IPv6）
+        // =================================================================
+        // 判断是不是 Clash 自己的 TUN 网卡
+        static bool IsTunLike(NetworkInterface ni)
+        {
+            if (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) return true;
+            var n = ni.Name ?? "";
+            return n.IndexOf("Clash", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("Mihomo", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("Meta", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("TUN", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        // 找出所有真正对外的物理网卡。
+        // 不能再用「第一个有网关的 Up 网卡」：TUN 起来后它排在最前面，
+        // 1.1.1.1 会被写到 Clash 自己的网卡上，物理网卡仍用路由器 DNS → 泄露。
+        static List<NetworkInterface> GetUplinkAdapters()
+        {
+            var list = new List<NetworkInterface>();
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    if (IsTunLike(ni)) continue;
+
+                    var props = ni.GetIPProperties();
+
+                    // 要有真实的上行网关。
+                    // 没有网关的网卡（Hyper-V 虚拟交换机、Docker、VMware 的内部网络）
+                    // 只用于本机通信，给它们设 1.1.1.1 没有意义，反而可能拖慢解析。
+                    bool hasGateway = false;
+                    foreach (var gw in props.GatewayAddresses)
+                    {
+                        if (gw.Address == null) continue;
+                        if (gw.Address.Equals(IPAddress.Any)) continue;
+                        if (gw.Address.Equals(IPAddress.IPv6Any)) continue;
+                        if (gw.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
+                        hasGateway = true;
+                        break;
+                    }
+                    if (!hasGateway) continue;
+
+                    // 要有真实的 IPv4（排除只有 fake-ip / TUN 网段的）
+                    bool hasRealV4 = false;
+                    foreach (var ua in props.UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
+                        var b = ua.Address.GetAddressBytes();
+                        if (b[0] == 198 && b[1] == 18) continue;   // 198.18.0.0/16：TUN / fake-ip 网段
+                        hasRealV4 = true;
+                    }
+                    if (!hasRealV4) continue;
+
+                    list.Add(ni);
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        static void RunHidden(string exe, string args, int timeoutMs = 15000)
+        {
+            RunHiddenOut(exe, args, timeoutMs);
+        }
+
+        /// <summary>
+        /// 跑一个隐藏进程并返回它的 stdout + stderr。
+        ///
+        /// 和 RunHidden 的区别：这个要读输出，用于需要判断结果的场景
+        /// （比如 Get-NetAdapterBinding 要解析输出，SetBinding 要检查有没有报错）。
+        /// </summary>
+        public static string RunHiddenOut(string exe, string args, int timeoutMs = 15000)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(exe, args)
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                };
+                using (var p = Process.Start(psi))
+                {
+                    // 必须先开始异步读，否则输出填满缓冲区会导致死锁
+                    var stdout = p.StandardOutput.ReadToEndAsync();
+                    var stderr = p.StandardError.ReadToEndAsync();
+
+                    if (!p.WaitForExit(timeoutMs))
+                    {
+                        try { p.Kill(); } catch { }
+                        return "";
+                    }
+
+                    var sb = new StringBuilder();
+                    try { sb.Append(stdout.Result); } catch { }
+                    try { sb.Append(stderr.Result); } catch { }
+                    return sb.ToString();
+                }
+            }
+            catch { return ""; }
+        }
+
+        public static void SetSystemNetwork(SwitchMode mode, Action<string> log)
+        {
+            if (!Core.IsElevated())
+            {
+                log("改网卡 DNS / IPv6 需要管理员权限，跳过");
+                log("  → 右键程序「以管理员身份运行」，否则 DNS 泄露修不掉");
+                return;
+            }
+
+            var adapters = GetUplinkAdapters();
+            if (adapters.Count == 0)
+            {
+                log("找不到物理网卡，跳过");
+                return;
+            }
+
+            foreach (var ni in adapters)
+            {
+                var name = ni.Name;
+                try
+                {
+                    if (mode == SwitchMode.Proxy)
+                    {
+                        // 指向 1.1.1.1：发往它的 53 端口流量会走 TUN，被 dns-hijack 劫持
+                        // 不能填 127.0.0.1 —— 回环不走 TUN，会被 ICS 接住
+                        RunHidden("netsh.exe",
+                            "interface ipv4 set dnsservers name=\"" + name + "\" static 1.1.1.1 primary");
+                        RunHidden("netsh.exe",
+                            "interface ipv4 add dnsservers name=\"" + name + "\" 8.8.8.8 index=2");
+
+                        // IPv6 也一起改：只改 IPv4 时，AAAA 查询仍会问到运营商 DNS
+                        // 不用关 IPv6 绑定，否则机场的 IPv6 节点会连不上
+                        RunHidden("netsh.exe",
+                            "interface ipv6 set dnsservers name=\"" + name + "\" static 2606:4700:4700::1111 primary");
+                        RunHidden("netsh.exe",
+                            "interface ipv6 add dnsservers name=\"" + name + "\" 2001:4860:4860::8888 index=2");
+                        log(name + " DNS → 1.1.1.1, 8.8.8.8（含 IPv6）");
+                    }
+                    else
+                    {
+                        RunHidden("netsh.exe",
+                            "interface ipv4 set dnsservers name=\"" + name + "\" static 223.5.5.5 primary");
+                        RunHidden("netsh.exe",
+                            "interface ipv4 add dnsservers name=\"" + name + "\" 119.29.29.29 index=2");
+                        RunHidden("netsh.exe",
+                            "interface ipv6 set dnsservers name=\"" + name + "\" source=dhcp");
+                        log(name + " DNS → 223.5.5.5, 119.29.29.29（IPv6 自动）");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    log("设置 " + name + " 失败: " + ex.Message);
+                }
+            }
+
+            // 关键：Windows 的「智能多网卡名称解析」会把同一个查询同时发给所有网卡。
+            // 物理网卡还挂着路由器 DNS（运营商）时，查询就从那里漏出去，
+            // 表现就是检测页上一半 Google/Cloudflare、一半中国电信。
+            try
+            {
+                using (var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient"))
+                {
+                    if (mode == SwitchMode.Proxy)
+                    {
+                        key.SetValue("DisableSmartNameResolution", 1, RegistryValueKind.DWord);
+                        log("已关闭多网卡并发 DNS 查询（防泄露）");
+                    }
+                    else
+                    {
+                        key.DeleteValue("DisableSmartNameResolution", false);
+                        log("已恢复系统默认 DNS 行为");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                log("写入 DNS 策略失败: " + ex.Message);
+            }
+
+            RunHidden("ipconfig.exe", "/flushdns", 10000);
+            log("DNS 缓存已刷新");
+
+            // 回读确认：写进去不等于生效
+            foreach (var ni in GetUplinkAdapters())
+            {
+                try
+                {
+                    var v4 = ni.GetIPProperties().DnsAddresses
+                        .Where(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                        .Select(a => a.ToString()).ToArray();
+                    log("  " + ni.Name + " 当前 IPv4 DNS: " +
+                        (v4.Length == 0 ? "(自动)" : string.Join(", ", v4)));
+                }
+                catch { }
+            }
+        }
+
+        // =================================================================
+        // 重启 Clash
+        // =================================================================
+        public static void RestartClash(SwitchMode mode, Action<string> log)
+        {
+            if (string.IsNullOrEmpty(ClashExe))
+            {
+                log("找不到 Clash 程序，跳过重启");
+                return;
+            }
+
+            var killFailed = new List<string>();
+            foreach (var n in new[] { "MyClash", "MyClashCore", "clash-verge", "Clash for Windows" })
+            {
+                try
+                {
+                    foreach (var p in Process.GetProcessesByName(n))
+                    {
+                        try { p.Kill(); }
+                        catch { killFailed.Add(n + "(" + p.Id + ")"); }
+                        finally { p.Dispose(); }
+                    }
+                }
+                catch { }
+            }
+            if (killFailed.Count > 0)
+            {
+                log("  [!] 有进程结束不掉（权限不足）: " + string.Join(", ", killFailed.ToArray()));
+                log("      说明 Clash 是以更高权限运行的。请到 Clash 界面里手动退出并重开。");
+            }
+            Thread.Sleep(3000);
+
+            try
+            {
+                // 用 explorer 代启：管理员权限下直接启动的子进程会随本程序退出而被杀
+                Process.Start(new ProcessStartInfo("explorer.exe", "\"" + ClashExe + "\"")
+                {
+                    UseShellExecute = true
+                });
+                log("正在启动 Clash…");
+            }
+            catch (Exception ex)
+            {
+                log("启动 Clash 失败: " + ex.Message);
+                return;
+            }
+
+            // 原来这里硬等 14 秒。实测 Clash 通常 3~6 秒就起来了，
+            // 白等 14 秒让整个「切换模式」流程慢得难以接受。
+            //
+            // 改成轮询：每 500ms 检查一次，起来了就立刻继续。
+            // 最长等 20 秒（给慢机器留余量），超时才算失败。
+            log("等待 Clash 启动…");
+            var coreNames = new[] { "MyClashCore", "clash-verge", "Clash for Windows", "mihomo" };
+            var found = false;
+            for (int waited = 0; waited < 20000; waited += 500)
+            {
+                foreach (var n in coreNames)
+                {
+                    try { if (Process.GetProcessesByName(n).Length > 0) { found = true; break; } }
+                    catch { }
+                }
+                if (found) break;
+                Thread.Sleep(500);
+            }
+
+            if (!found)
+            {
+                log("Clash 没能启动 —— 代理现在是断的");
+                log("  → 请手动打开: " + ClashExe);
+                return;
+            }
+            log("Clash 已启动");
+
+            if (mode == SwitchMode.Proxy)
+            {
+                log("等待 TUN 恢复…");
+                var up = false;
+                for (int waited = 0; waited < 20000; waited += 1000)
+                {
+                    try
+                    {
+                        if (NetworkInterface.GetAllNetworkInterfaces()
+                            .Any(ni => ni.Name.IndexOf("Clash", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || ni.Name.IndexOf("Mihomo", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || ni.Name.IndexOf("Meta", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || ni.Name.IndexOf("TUN", StringComparison.OrdinalIgnoreCase) >= 0))
+                        {
+                            up = true;
+                            break;
+                        }
+                    }
+                    catch { }
+                    Thread.Sleep(1000);
+                }
+                log(up ? "TUN 已恢复" : "TUN 未自动开启 —— 请到 Clash 界面手动打开「TUN 模式」");
+            }
+        }
+
+        // =================================================================
+        // 状态查询
+        // =================================================================
+        public class StatusInfo
+        {
+            public string ClashExe = "";
+            public string ConfigDir = "";
+            public string TunName = "";
+            public string TunState = "";
+            public string Dns = "";
+            public string AutoRoute = "";
+            public string Stack = "";
+            public string Timezone = "";
+            public string TimezoneOffset = "";
+            public string BrowserLang = "";
+            public string AppLocale = "";
+
+            // 诊断用：配置说 TUN 开着，网卡却不存在，是最常见的陷阱
+            public bool TunConfigEnabled;
+            public bool TunAdapterExists;
+            public bool ProxyEnabled;
+            public string ProxyServer = "";
+        }
+
+        // 返回一条条「看起来不对」的说明。空表示一切正常。
+        public static List<string> Diagnose(StatusInfo s, ExitInfo exit)
+        {
+            var list = new List<string>();
+
+            if (s == null) return list;
+
+            // 1. 配置说 TUN 开着，网卡却不存在 —— 最常见
+            if (s.TunConfigEnabled && !s.TunAdapterExists)
+            {
+                list.Add("TUN 配置为开启，但系统里没有 TUN 网卡 —— Clash 内核没有加载新配置。");
+                list.Add("解决办法：重启 Clash，或在 Clash 界面里把 TUN 关掉再打开。");
+            }
+
+            // 2. 网卡不在，系统代理也没开 → 完全直连
+            if (!s.TunAdapterExists && !s.ProxyEnabled)
+            {
+                list.Add("TUN 关闭且系统代理未开启 —— 当前所有流量都是直连，出口 IP 显示本机真实地址。");
+            }
+
+            // 3. 出口在中国大陆
+            if (exit != null && exit.Ok && string.Equals(exit.Country, "CN", StringComparison.OrdinalIgnoreCase))
+            {
+                list.Add("出口 IP 属于中国大陆（" + exit.City + "）—— 代理没有生效。");
+            }
+
+            // 4. TUN 开着，但物理网卡还在用路由器 / 国内 DNS。
+            //    Windows 会把同一个查询并发发给所有网卡，检测页就会看到中国大陆解析器。
+            if (s.TunAdapterExists)
+            {
+                try
+                {
+                    foreach (var ni in GetUplinkAdapters())
+                    {
+                        var v4 = ni.GetIPProperties().DnsAddresses
+                            .Where(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                            .Select(a => a.ToString()).ToArray();
+                        if (v4.Length == 0) continue;
+
+                        var domestic = v4.Any(ip =>
+                            ip.StartsWith("192.168.") || ip.StartsWith("10.") ||
+                            ip.StartsWith("172.16.") || ip.StartsWith("172.17.") ||
+                            ip.StartsWith("172.18.") || ip.StartsWith("172.19.") ||
+                            ip == "223.5.5.5" || ip == "119.29.29.29" || ip == "114.114.114.114");
+
+                        if (domestic)
+                        {
+                            list.Add(ni.Name + " 的 DNS 还是 " + string.Join(", ", v4) +
+                                     " —— 物理网卡仍在问路由器/运营商，检测页会报中国大陆 DNS 泄露。");
+                            list.Add("解决办法：以管理员身份运行本程序，重新切一次「全局 TUN 模式」。");
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return list;
+        }
+        public static StatusInfo GetStatus()
+        {
+            var s = new StatusInfo
+            {
+                ClashExe = ClashExe ?? "(未找到)",
+                ConfigDir = ConfigDir ?? "(未找到)",
+            };
+
+            // Clash 配置
+            if (!string.IsNullOrEmpty(SppPath) && File.Exists(SppPath))
+            {
+                try
+                {
+                    Dictionary<string, object> dns, tun;
+                    string err;
+                    if (TryReadClashSections(out dns, out tun, out err))
+                    {
+                        if (dns != null && dns.ContainsKey("nameserver"))
+                        {
+                            var ns = ToStrArray(dns["nameserver"]);
+                            if (ns != null && ns.Length > 0)
+                            {
+                                var joined = string.Join(", ", ns);
+                                var domestic = Regex.IsMatch(joined, "223\\.5\\.5\\.5|119\\.29\\.29\\.29|doh\\.pub|alidns");
+                                s.Dns = (domestic ? "国内 (" : "加密 IP 型 (") + joined + ")";
+                            }
+                        }
+                        if (tun != null)
+                        {
+                            object ar;
+                            s.AutoRoute = tun.TryGetValue("auto-route", out ar) && ar is bool && (bool)ar ? "开启" : "关闭";
+                            object st;
+                            s.Stack = tun.TryGetValue("stack", out st) && st != null ? st.ToString() : "(未知)";
+
+                            object en;
+                            s.TunConfigEnabled = tun.TryGetValue("enable", out en) && en is bool && (bool)en;
+                        }
+                    }
+                    else
+                    {
+                        s.Dns = "(读取失败: " + err + ")";
+                    }
+                }
+                catch (Exception ex) { s.Dns = "(读取失败: " + Truncate(ex.Message, 40) + ")"; }
+            }
+
+            // TUN 网卡
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    var n = ni.Name;
+                    if (n.IndexOf("Clash", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        n.IndexOf("Mihomo", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        n.IndexOf("Meta", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        s.TunName = n;
+                        s.TunState = ni.OperationalStatus == OperationalStatus.Up ? "开启" : "关闭";
+                        break;
+                    }
+                }
+                if (string.IsNullOrEmpty(s.TunName))
+                {
+                    s.TunName = "";
+                    s.TunState = "关闭";
+                }
+            }
+            catch { s.TunState = "(未知)"; }
+
+            // 网卡是否存在（配置说开着不代表真开着）
+            s.TunAdapterExists = !string.IsNullOrEmpty(s.TunName);
+
+            // 系统代理（IE/WinINET）
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                {
+                    if (key != null)
+                    {
+                        var pe = key.GetValue("ProxyEnable");
+                        s.ProxyEnabled = pe != null && ToIntSafe(pe) != 0;
+                        s.ProxyServer = (key.GetValue("ProxyServer") as string) ?? "";
+                    }
+                }
+            }
+            catch { }
+
+            // 系统时区
+            try
+            {
+                var tz = TimeZoneInfo.Local;
+                s.Timezone = tz.Id;
+                var off = tz.BaseUtcOffset;
+                s.TimezoneOffset = (off >= TimeSpan.Zero ? "+" : "-") +
+                    Math.Abs(off.Hours).ToString("00") + ":" + Math.Abs(off.Minutes).ToString("00");
+            }
+            catch { }
+
+            // 浏览器语言
+            var paths = GetBrowserPaths();
+            if (paths != null)
+            {
+                try
+                {
+                    if (File.Exists(paths.Pref))
+                        s.BrowserLang = GetJsonStr(File.ReadAllText(paths.Pref, Encoding.UTF8), "accept_languages") ?? "(跟随系统)";
+                    if (File.Exists(paths.State))
+                        s.AppLocale = GetJsonStr(File.ReadAllText(paths.State, Encoding.UTF8), "app_locale") ?? "(跟随系统)";
+                }
+                catch { }
+            }
+
+            return s;
+        }
+
+        // =================================================================
+        // 主流程
+        // =================================================================
+        public static void RunSwitch(SwitchMode mode, SwitchOptions opts, Action<string> log)
+        {
+            log("");
+            log("========== 切换到 " + (mode == SwitchMode.Proxy ? "全局 TUN 模式" : "本地直连模式") + " ==========");
+            log("");
+
+            // ---- 1. 探测出口 ----
+            log("[1/5] 探测代理出口");
+            ExitInfo exitInfo = null;
+            var needExit = mode == SwitchMode.Proxy && (!opts.SkipTimezone || !opts.SkipLanguage);
+            if (needExit)
+            {
+                var clashAlive = Process.GetProcessesByName("MyClashCore").Length > 0
+                              || Process.GetProcessesByName("clash-verge").Length > 0
+                              || Process.GetProcessesByName("Clash for Windows").Length > 0
+                              || Process.GetProcessesByName("mihomo").Length > 0;
+                if (!clashAlive)
+                {
+                    log("  [!!] Clash 没在运行，取不到出口信息");
+                    log("       先启动 Clash（并打开 TUN）再试，或勾选「不改时区」「不改语言」跳过");
+                }
+                else
+                {
+                    exitInfo = GetExitInfo(null, opts.ManualCountry);
+                    if (exitInfo.Ok)
+                    {
+                        log("  出口: " + MaskIp(exitInfo.Ip) + "  " + exitInfo.Country + " " + exitInfo.City +
+                            "  " + (string.IsNullOrEmpty(exitInfo.Timezone) ? "(时区未知)" : exitInfo.Timezone) +
+                            "  [" + exitInfo.Source + "]");
+                    }
+                    else
+                    {
+                        log("  [!!] 探测失败: " + exitInfo.Reason);
+                        if (!string.IsNullOrEmpty(exitInfo.Ip)) log("       已知 IP: " + MaskIp(exitInfo.Ip));
+                        if (!string.IsNullOrEmpty(exitInfo.Detail)) log("       详情: " + exitInfo.Detail);
+                        if (!string.IsNullOrEmpty(exitInfo.Hint)) log("       建议: " + exitInfo.Hint);
+                        log("       本次将跳过时区和语言，只改 DNS/TUN");
+                    }
+                }
+            }
+            else
+            {
+                log("  跳过（本地模式，或已勾选跳过）");
+            }
+
+            // ---- 2. 写 Clash 配置 ----
+            log("");
+            log("[2/5] 写 Clash 配置（DNS + TUN）");
+            WriteClashConfig(mode, log);
+
+            // ---- 3. 系统网络 + 时区 ----
+            log("");
+            log("[3/5] 系统设置");
+            SetSystemNetwork(mode, log);
+
+            if (opts.SkipTimezone)
+            {
+                log("  时区: 已跳过");
+            }
+            else if (mode == SwitchMode.Proxy)
+            {
+                if (exitInfo != null && exitInfo.Ok)
+                    SetSystemTimezone(exitInfo.Timezone, log);
+                else
+                    log("  时区: 没有出口信息，保持当前时区");
+            }
+            else
+            {
+                SetSystemTimezone("Asia/Shanghai", log);
+            }
+
+            // ---- 4. 浏览器语言 ----
+            log("");
+            log("[4/5] 浏览器语言");
+            if (opts.SkipLanguage)
+            {
+                log("  已跳过");
+            }
+            else if (mode == SwitchMode.Proxy)
+            {
+                string langCode = null;
+                if (!string.IsNullOrEmpty(exitInfo != null ? exitInfo.Country : null))
+                {
+                    string mapped;
+                    if (Data.CountryLang.TryGetValue(exitInfo.Country, out mapped)) langCode = mapped;
+                }
+                if (!string.IsNullOrEmpty(langCode))
+                {
+                    log("  目标语言: " + langCode);
+                    if (SetBrowserLanguage(langCode, opts.LangHttpOnly, log))
+                        log("  [OK] 浏览器语言 → " + langCode);
+                    else
+                        log("  [!!] 浏览器语言设置失败");
+                }
+                else
+                {
+                    log("  没有出口国家的语言映射，跳过");
+                }
+            }
+            else
+            {
+                ClearBrowserLanguage(log);
+                log("  [OK] 浏览器语言已恢复跟随系统");
+            }
+
+            // ---- 5. 重启 ----
+            log("");
+            log("[5/5] 重启 Clash");
+            if (opts.SkipRestart)
+            {
+                log("  已跳过，手动启动后生效");
+            }
+            else
+            {
+                RestartClash(mode, log);
+            }
+
+            log("");
+            log("========== 完成 ==========");
+        }
+    }
+
+    // =====================================================================
+    // 主窗体
+    // =====================================================================
+
+    static class Program
+    {
+        // winexe 没有自带控制台；命令行模式下要挂到父进程的控制台上才能看到输出
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        static extern bool AttachConsole(int dwProcessId);
+        const int ATTACH_PARENT_PROCESS = -1;
+
+        [STAThread]
+        static void Main(string[] args)
+        {
+            // ---- 命令行模式（自检 / 排错，不弹窗）----
+            if (args != null && args.Length > 0)
+            {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+
+                var a = args[0].ToLowerInvariant();
+                if (a == "--version" || a == "-v")
+                {
+                    var ver = "ClashSwitch " + Core.Version;
+                    try { Console.WriteLine(ver); Console.Out.Flush(); } catch { }
+                    try
+                    {
+                        var vp = System.IO.Path.Combine(
+                            System.IO.Path.GetDirectoryName(Application.ExecutablePath), "version.txt");
+                        System.IO.File.WriteAllText(vp, ver, new UTF8Encoding(false));
+                    }
+                    catch { }
+                    return;
+                }
+                if (a == "--selftest")
+                {
+                    // 用 Environment.Exit 而不是 return：
+                    //
+                    // HttpGet 的硬超时会放弃卡在 DNS 解析里的请求，但那些
+                    // 请求占用的线程池线程是前台线程，进程要等它们跑完才能退。
+                    //
+                    // 实测：自检各段耗时加起来 32 秒，但进程总耗时 78 秒，
+                    // 差的 46 秒全在等这些被放弃的请求。
+                    //
+                    // Environment.Exit 会立刻终止所有线程（包括前台的）。
+                    // 对命令行工具来说这是对的 —— 结果已经写进 selftest.txt 了。
+                    int code = SelfTest();
+                    try { Console.Out.Flush(); } catch { }
+                    Environment.Exit(code);
+                }
+                if (a == "--dump-ui")
+                {
+                    // 主窗体的 Load 里会调 DumpUi
+                    Environment.SetEnvironmentVariable("CLASHSWITCH_DUMPUI", "1");
+                }
+                if (a == "--ipv6")
+                {
+                    AttachConsole(ATTACH_PARENT_PROCESS);
+                    Console.OutputEncoding = Encoding.UTF8;
+                    Core.Initialize();
+
+                    var sub = args.Length > 1 ? args[1].ToLowerInvariant() : "status";
+
+                    if (sub == "status")
+                    {
+                        Console.WriteLine();
+                        Console.WriteLine("  IPv6 状态");
+                        Console.WriteLine();
+                        var st = Ipv6.Get();
+                        Console.WriteLine(Ipv6.Format(st));
+                        Environment.ExitCode = 0;
+                        return;
+                    }
+
+                    if (sub == "off" || sub == "on")
+                    {
+                        if (!Core.IsElevated())
+                        {
+                            Console.WriteLine("  需要管理员权限。请以管理员身份运行。");
+                            Environment.ExitCode = 1;
+                            return;
+                        }
+
+                        var scope = Ipv6.Scope.PhysicalOnly;
+                        if (args.Length > 2)
+                        {
+                            var s3 = args[2].ToLowerInvariant();
+                            if (s3 == "all") scope = Ipv6.Scope.AllAdapters;
+                            else if (s3 == "global") scope = Ipv6.Scope.Global;
+                        }
+
+                        Console.WriteLine();
+                        Console.WriteLine("  " + (sub == "off" ? "关闭" : "恢复") + " IPv6（" +
+                            (scope == Ipv6.Scope.PhysicalOnly ? "仅物理网卡" :
+                             scope == Ipv6.Scope.AllAdapters ? "所有网卡" : "全局") + "）");
+                        Console.WriteLine();
+
+                        var results = sub == "off"
+                            ? Ipv6.Disable(scope, m => Console.WriteLine(m))
+                            : Ipv6.Enable(scope, m => Console.WriteLine(m));
+
+                        Console.WriteLine();
+                        foreach (var r in results) Console.WriteLine("  " + r);
+
+                        Environment.ExitCode = 0;
+                        return;
+                    }
+
+                    Console.WriteLine("用法: ClashSwitch.exe --ipv6 [status|off|on] [all|global]");
+                    Environment.ExitCode = 1;
+                    return;
+                }
+                if (a == "--claude-exit")
+                {
+                    AttachConsole(ATTACH_PARENT_PROCESS);
+                    Console.OutputEncoding = Encoding.UTF8;
+                    Core.Initialize();
+
+                    Console.WriteLine();
+                    Console.WriteLine("  探测 Claude 实际看到的出口…");
+                    Console.WriteLine();
+
+                    var ce = ClaudeExit.Run();
+                    Console.WriteLine(ClaudeExit.Format(ce));
+
+                    if (!string.IsNullOrEmpty(ce.Ip))
+                    {
+                        // 对比通用出口，两条线路不同时要说清楚
+                        var genIp = Core.QueryIpOnly();
+                        if (!string.IsNullOrEmpty(genIp) && genIp != ce.Ip)
+                        {
+                            Console.WriteLine();
+                            Console.WriteLine("  通用出口    " + genIp + "  ← 和 Claude 出口不同");
+                            Console.WriteLine("              Claude 走的是另一条线路（通常是 IPv6），");
+                            Console.WriteLine("              只查通用出口会得出错误的时区/语言结论。");
+                        }
+                    }
+
+                    var outPath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "claude-exit.txt");
+                    try { File.WriteAllText(outPath, ClaudeExit.Format(ce), new UTF8Encoding(false)); } catch { }
+
+                    Environment.ExitCode = string.IsNullOrEmpty(ce.Ip) ? 1
+                        : (ClaudeExit.IsSupported(ce.EffectiveCountry) ? 0 : 2);
+                    return;
+                }
+                if (a == "--ip-risk")
+                {
+                    AttachConsole(ATTACH_PARENT_PROCESS);
+                    Console.OutputEncoding = Encoding.UTF8;
+                    Core.Initialize();
+
+                    var targetIp = args.Length > 1 ? args[1] : Core.QueryIpOnly();
+                    if (string.IsNullOrEmpty(targetIp))
+                    {
+                        Console.WriteLine("取不到 IP");
+                        Environment.ExitCode = 1;
+                        return;
+                    }
+
+                    Console.WriteLine();
+                    Console.WriteLine("  查询 " + targetIp + " 的风险画像…");
+                    Console.WriteLine();
+
+                    var prof = IpRisk.Query(targetIp);
+                    var text = IpRisk.Format(prof);
+
+                    // 第二个独立数据源（Scamalytics）—— 两个结论并排看
+                    var sa = Scamalytics.Query(targetIp);
+                    var cross = Scamalytics.Compare(prof, sa);
+                    text += "\n" + Scamalytics.Format(sa);
+                    text += "\n  交叉验证  " + cross.Text + "  [" + cross.Level + "风险]";
+                    if (cross.Notes.Count > 0)
+                        foreach (var n in cross.Notes) text += "\n            · " + n;
+                    // 最后一行必须是合成结论，不能是本地那半句（否则会和上面的等级自相矛盾）
+                    text += "\n\n  风险评估  " + cross.Advice + "\n";
+
+                    Console.WriteLine(text);
+
+                    var outPath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "ip-risk.txt");
+                    try { File.WriteAllText(outPath, text, new UTF8Encoding(false)); } catch { }
+
+                    // 高风险退出码 2
+                    Environment.ExitCode = cross.LevelValue >= 2 ? 2 : 0;
+                    return;
+                }
+                if (a == "--node-scan" || a == "--node-scan-enable")
+                {
+                    AttachConsole(ATTACH_PARENT_PROCESS);
+                    Console.OutputEncoding = Encoding.UTF8;
+                    Core.Initialize();
+
+                    if (a == "--node-scan-enable")
+                    {
+                        string sec;
+                        Console.WriteLine();
+                        if (ClashApi.EnableEndpoint(m => Console.WriteLine("  " + m), out sec))
+                        {
+                            var ep = ClashApi.Read();
+                            Console.WriteLine("  已写入 Clash 控制接口配置：");
+                            Console.WriteLine("    external-controller: " + (ep != null ? ep.Base : "(未读到)"));
+                            Console.WriteLine("    secret:              " + sec);
+                            Console.WriteLine();
+                            Console.WriteLine("  下一步：重启一次 Clash 内核，这个接口才会开始监听。");
+                            Console.WriteLine("          （Clash Plus 的内核是管理员权限跑的，普通权限杀不掉，");
+                            Console.WriteLine("            请在本程序以管理员身份运行时做，或者去 Clash 界面里重启）");
+                            Environment.ExitCode = 0;
+                        }
+                        else
+                        {
+                            Console.WriteLine("  写入失败：找不到 Clash 的配置文件");
+                            Environment.ExitCode = 1;
+                        }
+                        return;
+                    }
+
+                    var scan = NodeScan.Run(m => Console.WriteLine("  " + m));
+                    var dump = NodeScan.Format(scan);
+                    Console.WriteLine();
+                    Console.WriteLine(dump);
+
+                    var fp = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "node-scan.txt");
+                    try { File.WriteAllText(fp, dump, new UTF8Encoding(false)); } catch { }
+
+                    Environment.ExitCode = scan.Ok ? 0 : 1;
+                    return;
+                }
+                if (a == "--node-test")
+                {
+                    AttachConsole(ATTACH_PARENT_PROCESS);
+                    Console.OutputEncoding = Encoding.UTF8;
+                    Core.Initialize();
+
+                    Console.WriteLine();
+                    var tr = NodeScan.RunFromConfig(m => Console.WriteLine("  " + m));
+                    var dump2 = NodeScan.Format(tr);
+                    Console.WriteLine();
+                    Console.WriteLine(dump2);
+
+                    var fp2 = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "node-test.txt");
+                    try { File.WriteAllText(fp2, dump2, new UTF8Encoding(false)); } catch { }
+
+                    Environment.ExitCode = tr.Ok ? 0 : 1;
+                    return;
+                }
+                if (a == "--scamalytics")
+                {
+                    AttachConsole(ATTACH_PARENT_PROCESS);
+                    Console.OutputEncoding = Encoding.UTF8;
+                    Core.Initialize();
+
+                    var targetIp = args.Length > 1 ? args[1] : Core.QueryIpOnly();
+                    if (string.IsNullOrEmpty(targetIp))
+                    {
+                        Console.WriteLine("取不到 IP");
+                        Environment.ExitCode = 1;
+                        return;
+                    }
+
+                    var only = Scamalytics.Refresh(targetIp);
+                    var report = Scamalytics.Format(only);
+
+                    var outPath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "scamalytics.txt");
+                    try { File.WriteAllText(outPath, report, new UTF8Encoding(false)); } catch { }
+
+                    Console.WriteLine(report);
+                    Environment.ExitCode = only != null && only.Ok ? 0 : 1;
+                    return;
+                }
+                if (a == "--dns-leak")
+                {
+                    AttachConsole(ATTACH_PARENT_PROCESS);
+                    Console.OutputEncoding = Encoding.UTF8;
+                    Core.Initialize();
+                    var rounds = (args.Length > 1 && args[1] == "-e") ? 8 : 5;
+
+                    var sw2 = Stopwatch.StartNew();
+                    var res = DnsLeakProbe.Run(msg => Console.WriteLine(msg), rounds);
+                    sw2.Stop();
+
+                    Console.WriteLine();
+                    Console.WriteLine("  出口: " + res.UserIp + "  " + res.UserCountry);
+                    Console.WriteLine();
+                    if (res.Resolvers.Count > 0)
+                    {
+                        Console.WriteLine("  " + "IP".PadRight(18) + "国家".PadRight(14) + "城市".PadRight(14) + "ISP");
+                        Console.WriteLine("  " + new string('-', 70));
+                        foreach (var x in res.Resolvers)
+                        {
+                            var mark = x.IsCn && res.UserCc != "cn" ? "  泄露" : "";
+                            Console.WriteLine("  " + x.Ip.PadRight(18) + (x.Country ?? "").PadRight(14) +
+                                              (x.City ?? "").PadRight(14) + (x.Isp ?? "") + mark);
+                        }
+                        Console.WriteLine("  " + new string('-', 70));
+                    }
+                    Console.WriteLine();
+                    Console.WriteLine((res.Leaked ? "  [!!] " : "  [OK] ") + res.Verdict);
+                    Console.WriteLine("        " + res.Detail);
+                    Console.WriteLine("        （耗时 " + sw2.ElapsedMilliseconds + " ms）");
+
+                    var outPath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "dns-leak.txt");
+                    try
+                    {
+                        var sb2 = new StringBuilder();
+                        sb2.AppendLine("出口: " + res.UserIp + " " + res.UserCountry);
+                        foreach (var x in res.Resolvers)
+                            sb2.AppendLine(x.Ip + " | " + x.Country + " | " + x.City + " | " + x.Isp + " | " + x.Cc);
+                        sb2.AppendLine((res.Leaked ? "LEAKED" : "OK") + ": " + res.Verdict);
+                        File.WriteAllText(outPath, sb2.ToString(), new UTF8Encoding(false));
+                    }
+                    catch { }
+
+                    Environment.ExitCode = res.Leaked ? 2 : 0;
+                    return;
+                }
+                if (a == "--webrtc-test")
+                {
+                    AttachConsole(ATTACH_PARENT_PROCESS);
+                    Console.OutputEncoding = Encoding.UTF8;
+                    Core.Initialize();
+                    var r = WebRtcProbe.Run(msg => Console.WriteLine(msg));
+                    var path = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "webrtc-test.txt");
+                    try { File.WriteAllText(path, r ?? "(null)", new UTF8Encoding(false)); } catch { }
+                    Environment.ExitCode = (r != null && r.Contains("[OK]")) ? 0 : 2;
+                    return;
+                }
+                if (a == "--help" || a == "-h" || a == "-?" || a == "/?")
+                {
+                    Console.OutputEncoding = Encoding.UTF8;
+                    Console.WriteLine("Clash 一键切换 v1.2.0");
+                    Console.WriteLine();
+                    Console.WriteLine("  ClashSwitch.exe              启动图形界面");
+                    Console.WriteLine("  ClashSwitch.exe --selftest     自检（只读，不改任何配置）");
+                    Console.WriteLine("  ClashSwitch.exe --webrtc-test  检测 WebRTC 泄漏");
+                    Console.WriteLine("  ClashSwitch.exe --dns-leak     检测 DNS 泄露（-e 深度测试）");
+                    Console.WriteLine("  ClashSwitch.exe --ip-risk [ip] 查询 IP 风险画像（机房/住宅/VPN/Tor，含 Scamalytics 交叉验证）");
+                    Console.WriteLine("  ClashSwitch.exe --scamalytics [ip]  只查 Scamalytics 欺诈分（第二数据源）");
+                    Console.WriteLine("  ClashSwitch.exe --node-test    \u8282\u70b9\u4f53\u68c0\uff1a\u7528\u914d\u7f6e\u6587\u4ef6\u91cc\u7684\u51ed\u636e\u9010\u6761\u5b9e\u6d4b\u51fa\u53e3 IP\uff08\u4e0d\u78b0\u4f60\u7684 Clash\uff09");
+                    Console.WriteLine("  ClashSwitch.exe --node-scan    节点体检：逐条实测出口 IP，给出该用哪条（需 Clash 开外部控制器）");
+                    Console.WriteLine("  ClashSwitch.exe --claude-exit  探测 Claude 实际出口（含 IPv6）");
+                    Console.WriteLine("  ClashSwitch.exe --ipv6 [status|off|on] [all|global]");
+                    Console.WriteLine("                                 查看 / 关闭 / 恢复 IPv6");
+                    Console.WriteLine("  ClashSwitch.exe --version    显示版本");
+                    return;
+                }
+            }
+
+            // ---- 单实例检查 ----
+            // 提权重启时新旧两个实例会短暂并存，重启后如果旧实例还活着就会开两个窗口。
+            // 用命名 Mutex 拦住第二个。
+            //
+            // 注意：Mutex 名字要用 Global\ 前缀，否则提权前后处于不同的会话命名空间，
+            // 拦不住「普通权限 + 管理员权限」这种情况。
+            //
+            // 提权重启时旧实例会主动调用 Application.Exit()，所以在新的实例拿到
+            // Mutex 之前，旧实例必须已经释放 —— 用短超时重试解决这个竞态。
+            // 单实例检测。
+            //
+            // 试过两种方式：
+            //   · 命名 Mutex + WaitOne —— 同线程可重入，判断不出「已有实例」
+            //   · 命名 Mutex + createdNew —— 非管理员创建 Global\ 前缀会失败，
+            //     走了 catch 就变成「永远认为自己是第一个」
+            //
+            // 最后用最朴素但最可靠的：看有没有同名进程在跑。
+            // 我们自己的 exe 名字是固定的，不会误判。
+            //
+            // 提权重启时会短暂出现两个进程（旧的在退、新的在起），
+            // 所以加一个宽限期：如果检测到的旧进程启动时间比我们还晚，
+            // 说明它是新起来的那一个，我们才应该退。
+            bool owned = true;
+            try
+            {
+                var self = Process.GetCurrentProcess();
+                var others = Process.GetProcessesByName(self.ProcessName);
+                var myStart = self.StartTime;
+
+                foreach (var p in others)
+                {
+                    if (p.Id == self.Id) { p.Dispose(); continue; }
+
+                    var otherStart = DateTime.MaxValue;
+                    try { otherStart = p.StartTime; } catch { }
+                    p.Dispose();
+
+                    // 只有「比我先启动」的实例才算真实的旧实例。
+                    // 提权重启时新实例比旧实例晚启动，所以这里会放过它，
+                    // 让旧实例自己退出。
+                    if (otherStart < myStart)
+                    {
+                        owned = false;
+                        break;
+                    }
+                }
+            }
+            catch { owned = true; }
+
+            if (!owned)
+            {
+                // 提权重启时新实例比旧实例晚启动几十毫秒，旧实例正在退。
+                // 给它一点时间，不要弹窗打断用户。
+                for (int i = 0; i < 25; i++)
+                {
+                    System.Threading.Thread.Sleep(200);
+                    try
+                    {
+                        var me = Process.GetCurrentProcess();
+                        var list = Process.GetProcessesByName(me.ProcessName);
+                        bool stillThere = false;
+                        foreach (var p in list)
+                        {
+                            if (p.Id == me.Id) { p.Dispose(); continue; }
+                            DateTime st = DateTime.MaxValue;
+                            try { st = p.StartTime; } catch { }
+                            p.Dispose();
+                            if (st < me.StartTime) { stillThere = true; break; }
+                        }
+                        if (!stillThere) { owned = true; break; }
+                    }
+                    catch { }
+                }
+            }
+
+            if (!owned)
+            {
+                // 真的已经有另一个实例在跑 —— 直接退出，不弹窗。
+                //
+                // 弹窗会让用户困惑（尤其提权重启时），而且如果旧实例在托盘里
+                // 用户根本看不到窗口，弹窗反而是干扰。
+                // 第一次启动前的「已经有一个实例在运行」只需要一个气泡提示即可，
+                // 这里干脆什么都不做，静默退出。
+                return;
+            }
+
+            try
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new MainForm());
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("程序启动失败：\n\n" + ex.ToString(), "错误",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        // 只在内存里做「读出 → 写回 → 再读」往返，不落盘。
+        // 用来证明 JSON 序列化不会丢字段（这是最危险的一步）。
+        //
+        // 注意：本程序是 winexe，没有自带控制台。AttachConsole 在输出被重定向时
+        // 也拿不到句柄，所以结果同时写一份到 exe 旁边的 selftest.txt。
+        static int SelfTest()
+        {
+            var sw = new StringWriter();
+            var realOut = Console.Out;
+            Console.SetOut(sw);
+
+            int code;
+            try
+            {
+                code = SelfTestCore();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[XX] 自检异常: " + ex);
+                code = 3;
+            }
+            finally
+            {
+                Console.SetOut(realOut);
+            }
+
+            var text = sw.ToString();
+
+            try
+            {
+                Console.OutputEncoding = Encoding.UTF8;
+                Console.Write(text);
+                Console.Out.Flush();
+            }
+            catch { }
+
+            try
+            {
+                var dir = Path.GetDirectoryName(Application.ExecutablePath);
+                File.WriteAllText(Path.Combine(dir, "selftest.txt"), text, new UTF8Encoding(false));
+            }
+            catch
+            {
+                try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "ClashSwitch-selftest.txt"), text, new UTF8Encoding(false)); }
+                catch { }
+            }
+
+            return code;
+        }
+
+        static int SelfTestCore()
+        {
+            var fails = 0;
+
+
+            Console.WriteLine("=== ClashSwitch 自检 ===");
+            Console.WriteLine();
+
+            Core.Initialize(msg => Console.WriteLine("  " + msg));
+            Console.WriteLine("  管理员权限: " + (Core.IsElevated() ? "有" : "无"));
+            Console.WriteLine();
+
+            // 1. 读配置
+            Console.WriteLine("[1] 读 Clash 配置");
+            if (string.IsNullOrEmpty(Core.SppPath) || !File.Exists(Core.SppPath))
+            {
+                Console.WriteLine("  [XX] 找不到 shared_preferences.json");
+                return 1;
+            }
+            var size = new FileInfo(Core.SppPath).Length;
+            Console.WriteLine("  " + Core.SppPath);
+            Console.WriteLine("  " + Math.Round(size / 1024.0, 1) + " KB");
+
+            var raw = File.ReadAllText(Core.SppPath, Encoding.UTF8);
+            var outer = Util.ParseJson(raw);
+            if (outer == null) { Console.WriteLine("  [XX] 外层 JSON 解析失败"); return 1; }
+            var innerStr = outer["flutter.config"] as string;
+            var inner = Util.ParseJson(innerStr);
+            if (inner == null) { Console.WriteLine("  [XX] flutter.config 解析失败"); return 1; }
+            Console.WriteLine("  [OK] 外层 " + outer.Count + " 键 / 内层 " + inner.Count + " 键");
+
+            var cc = inner["patchClashConfig"] as Dictionary<string, object>;
+            if (cc == null) { Console.WriteLine("  [XX] 没有 patchClashConfig"); return 1; }
+            Console.WriteLine("  [OK] patchClashConfig " + cc.Count + " 键");
+
+            var dns1 = cc.ContainsKey("dns") ? cc["dns"] as Dictionary<string, object> : null;
+            var tun1 = cc.ContainsKey("tun") ? cc["tun"] as Dictionary<string, object> : null;
+            var ns1 = Core.ToStrArray(dns1 != null && dns1.ContainsKey("nameserver") ? dns1["nameserver"] : null);
+            var stack1 = tun1 != null && tun1.ContainsKey("stack") ? Convert.ToString(tun1["stack"]) : null;
+            Console.WriteLine("  nameserver: " + (ns1 == null ? "(无)" : string.Join(", ", ns1)));
+            Console.WriteLine("  stack:      " + (stack1 ?? "(无)"));
+
+            // 2. 往返测试
+            Console.WriteLine();
+            Console.WriteLine("[2] JSON 往返测试（只改内存，不落盘）");
+            var rt = Util.ParseJson(Util.SerializeJson(inner));
+            var cc2 = rt["patchClashConfig"] as Dictionary<string, object>;
+            var dns2 = cc2 != null && cc2.ContainsKey("dns") ? cc2["dns"] as Dictionary<string, object> : null;
+            var tun2 = cc2 != null && cc2.ContainsKey("tun") ? cc2["tun"] as Dictionary<string, object> : null;
+
+            var ns2 = Core.ToStrArray(dns2 != null && dns2.ContainsKey("nameserver") ? dns2["nameserver"] : null);
+            var stack2 = tun2 != null && tun2.ContainsKey("stack") ? Convert.ToString(tun2["stack"]) : null;
+
+            if (ns1 != null && ns2 != null && string.Join("|", ns1) == string.Join("|", ns2))
+                Console.WriteLine("  [OK] nameserver 完整保留");
+            else { Console.WriteLine("  [XX] nameserver 丢失或不一致"); fails++; }
+
+            if (stack1 == stack2)
+                Console.WriteLine("  [OK] stack 一致");
+            else { Console.WriteLine("  [XX] stack 不一致: " + stack1 + " → " + stack2); fails++; }
+
+            // 顶层键数量
+            if (outer.Count == Util.ParseJson(Util.SerializeJson(outer)).Count)
+                Console.WriteLine("  [OK] 外层键数量不变");
+            else { Console.WriteLine("  [XX] 外层键数量变化"); fails++; }
+
+            // 3. 出口探测
+            Console.WriteLine();
+            Console.WriteLine("[3] 出口探测");
+            var sw = Stopwatch.StartNew();
+            var ex = Core.GetExitInfo();
+            sw.Stop();
+
+            Console.WriteLine("  耗时 " + sw.ElapsedMilliseconds + " ms（取 IP " + ex.IpMs + " ms + 查位置 " + ex.GeoMs + " ms）" +
+                "  （代理设置: " + (Core.GetExplicitProxy() == null ? "直连" : "使用系统代理") + "）");
+            if (ex.Ok)
+                Console.WriteLine("  [OK] " + Core.MaskIp(ex.Ip) + "  " + ex.Country + " " + ex.City + "  " + ex.Timezone + "  [" + ex.Source + "]");
+            else
+            {
+                Console.WriteLine("  [!!] " + ex.Reason);
+                if (!string.IsNullOrEmpty(ex.Detail)) Console.WriteLine("       详情: " + ex.Detail);
+                fails++;
+            }
+
+            // 4. 时区映射
+            Console.WriteLine();
+            Console.WriteLine("[4] 时区映射");
+            if (ex.Ok && !string.IsNullOrEmpty(ex.Timezone))
+            {
+                string win;
+                if (Data.TzMap.TryGetValue(ex.Timezone, out win))
+                {
+                    var exists = TimeZoneInfo.GetSystemTimeZones().Any(z => z.Id == win);
+                    Console.WriteLine((exists ? "  [OK] " : "  [XX] ") + ex.Timezone + " → " + win + (exists ? "" : "（Windows 无此 ID）"));
+                    if (!exists) fails++;
+                }
+                else { Console.WriteLine("  [!!] " + ex.Timezone + " 不在映射表"); fails++; }
+            }
+            else Console.WriteLine("  (跳过)");
+
+            // 5. 语言映射
+            Console.WriteLine();
+            Console.WriteLine("[5] 语言映射");
+            if (ex.Ok && !string.IsNullOrEmpty(ex.Country))
+            {
+                string lang;
+                if (Data.CountryLang.TryGetValue(ex.Country, out lang))
+                    Console.WriteLine("  [OK] " + ex.Country + " → " + lang);
+                else { Console.WriteLine("  [!!] " + ex.Country + " 不在映射表"); fails++; }
+            }
+            else Console.WriteLine("  (跳过)");
+
+            // 6. 浏览器
+            Console.WriteLine();
+            Console.WriteLine("[6] 浏览器语言");
+            var st = Core.GetStatus();
+            Console.WriteLine("  accept_languages: " + (string.IsNullOrEmpty(st.BrowserLang) ? "(跟随系统)" : st.BrowserLang));
+            Console.WriteLine("  app_locale:       " + (string.IsNullOrEmpty(st.AppLocale) ? "(跟随系统)" : st.AppLocale));
+
+            // 7. 一致性检查：配置说的和实际符不符
+            Console.WriteLine();
+            Console.WriteLine("[7] 一致性检查");
+            var st2 = Core.GetStatus();
+
+            Console.WriteLine("  TUN 配置:     " + (st2.TunConfigEnabled ? "开启" : "关闭"));
+            Console.WriteLine("  TUN 网卡:     " + (st2.TunAdapterExists ? st2.TunName : "(不存在)"));
+            Console.WriteLine("  系统代理:     " + (st2.ProxyEnabled ? st2.ProxyServer : "未开启"));
+
+            var diag = Core.Diagnose(st2, ex);
+            if (diag.Count == 0)
+            {
+                Console.WriteLine("  [OK] 未发现问题");
+            }
+            else
+            {
+                foreach (var d in diag)
+                    Console.WriteLine("  [!]  " + d);
+                fails++;
+            }
+
+            Console.WriteLine();
+            Console.WriteLine("=== 自检完成，失败项: " + fails + " ===");
+
+
+            return fails == 0 ? 0 : 2;
+        }
+    }
+}
