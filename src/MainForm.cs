@@ -313,6 +313,31 @@ namespace ClashSwitch
             catch { }
         }
 
+        /// <summary>
+        /// 尺寸变化后重算圆角裁剪区域。
+        ///
+        /// Win10 上窗口圆角是靠 SetWindowRgn 裁出来的，区域大小在设置那一刻就固定了。
+        /// 只在启动时设一次的话，用户把窗口拖大，多出来的部分会被裁掉 ——
+        /// 这就是「拖拽变大变小有问题」的根因。
+        ///
+        /// 节流到 60ms：拖拽时 Resize 每秒触发几十次，
+        /// 每次都重建 GDI 区域会明显卡顿。
+        /// </summary>
+        DateTime _lastCornerRefresh = DateTime.MinValue;
+
+        void RefreshWindowCorners()
+        {
+            try
+            {
+                var now = DateTime.UtcNow;
+                if ((now - _lastCornerRefresh).TotalMilliseconds < 60) return;
+                _lastCornerRefresh = now;
+
+                Native.RefreshCorners(this, Skin.Cur.Radius + 2);
+            }
+            catch { }
+        }
+
         // =====================================================================
         // 日志
         // =====================================================================

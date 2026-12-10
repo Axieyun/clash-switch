@@ -282,7 +282,7 @@ namespace ClashSwitch
             return Path.Combine(dir, "settings.ini");
         }
 
-        public const string Version = "4.6.1";
+        public const string Version = "4.7.0";
 
         // 查 GitHub 最新 release。失败静默 —— 网络不通不该打扰用户。
         public static async Task<string> GetLatestVersionAsync()

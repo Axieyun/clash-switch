@@ -143,7 +143,7 @@ if (-not (Test-Path $iconPath)) {
 # ---------------------------------------------------------------------------
 # 程序集版本信息
 # ---------------------------------------------------------------------------
-$ver = '4.6.1.0'
+$ver = '4.7.0.0'
 $asmInfo = Join-Path $env:TEMP ('clashswitch-asm-' + [guid]::NewGuid().ToString('N') + '.cs')
 @"
 using System.Reflection;

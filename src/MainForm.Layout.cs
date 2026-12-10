@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -56,6 +56,11 @@ namespace ClashSwitch
         Button _btnDiagnose, _btnClearLog, _btnDnsTest;
         ToolTip _tips;
 
+        // ---- 三个面板（Relayout 要按窗口尺寸重排它们）----
+        Panel _secStatus, _secAction, _secLog;
+        StatusStrip _statusBar;
+        Label _lblV6Hint;
+
         // ---- 缓存 ----
         ExitInfo _exit;
         string _exitError;
@@ -70,13 +75,133 @@ namespace ClashSwitch
             BuildActionSection();
             BuildLogSection();
             BuildStatusBar();
+            Relayout();   // 构造完先排一次，避免初始尺寸不对
 
             Load += OnLoaded;
             FormClosing += OnFormClosing;
             Resize += (s, e) =>
             {
-                if (WindowState == FormWindowState.Minimized) HideToTray();
+                if (WindowState == FormWindowState.Minimized) { HideToTray(); return; }
+                Relayout();
+                // 圆角裁剪区域必须跟着尺寸重算，否则拖大后多出来的部分会被裁掉
+                RefreshWindowCorners();
             };
+        }
+
+        // =====================================================================
+        // 重排（窗口拖拽变大变小的核心）
+        //
+        // ## 原来为什么坏
+        //
+        // 三个面板的位置和尺寸都是构造时算死的绝对值：
+        //   状态区 y=8   h=236
+        //   操作区 y=246 h=282
+        //   日志区 y=566 h=客户区高-566-16
+        //
+        // 而内层控件一律用绝对坐标 + 固定宽，且大部分没设 Anchor。
+        // 结果：
+        //   · 拉宽：面板跟着变宽（Anchor 有 Left|Right），但里面的值标签宽度不变，
+        //          右侧留一大片空白
+        //   · 拉窄：值标签和几个 Hint 溢出面板被裁掉（实测 820 宽时溢出 6~148px）
+        //   · 拉矮：日志区 top 还是 566，客户区只有 561 高 → 整个日志面板跑到
+        //          窗口外面，用户以为「日志没了」
+        //
+        // ## 现在怎么排
+        //
+        // 全部改成按客户区实时算，Resize 时重排一次：
+        //   1. 三个面板统一宽度 = 客户区 - Gap*3
+        //   2. 状态区和操作区高度固定（内容决定），日志区吃掉剩余高度
+        //   3. 状态区的值标签按面板宽度重算宽（右侧给「显示/隐藏」按钮留位）
+        //   4. 状态区那个按钮贴右边缘
+        //   5. 日志区的文本框和底部按钮跟着面板走
+        //
+        // 高度不够时把日志区压到最小，而不是让它跑到窗口外 ——
+        // 宁可日志矮一点，也不能让它消失。
+        // =====================================================================
+        void Relayout()
+        {
+            if (_secStatus == null || _secAction == null || _secLog == null) return;
+            if (IsDisposed || Disposing) return;
+
+            int w = ClientSize.Width - Metrics.Gap * 3;
+            if (w < Metrics.MinW - Metrics.Gap * 3 - 40) w = Metrics.MinW - Metrics.Gap * 3 - 40;
+            if (w <= 0) return;
+
+            // ---- 状态区 ----
+            _secStatus.Bounds = new Rectangle(Metrics.Gap, Metrics.Gap,
+                w, Metrics.StatusSectionH);
+            RelayoutStatusInner(w);
+
+            // ---- 操作区 ----
+            int actionY = _secStatus.Bottom + Metrics.Gap;
+            _secAction.Bounds = new Rectangle(Metrics.Gap, actionY,
+                w, Metrics.ActionSectionH);
+
+            // IPv6 提示行：宽度按面板可用空间算，别越过右边界
+            if (_lblV6Hint != null)
+            {
+                int hintLeft = Metrics.Padding + 542;
+                int hintW = w - hintLeft - Metrics.Padding;
+                _lblV6Hint.Width = Math.Max(80, hintW);
+            }
+
+            // ---- 日志区：吃掉剩余高度 ----
+            int logY = _secAction.Bottom + Metrics.Gap;
+            // 扣掉状态栏高度，否则日志底部会被状态栏盖住
+            int statusH = _statusBar != null ? _statusBar.Height : 22;
+            int avail = ClientSize.Height - statusH - logY - Metrics.Gap;
+            int logH = Math.Max(Metrics.LogSectionMinH, avail);
+
+            _secLog.Bounds = new Rectangle(Metrics.Gap, logY, w, logH);
+            RelayoutLogInner();
+        }
+
+        /// <summary>状态区内部：值标签按面板宽度重算，右侧按钮贴边</summary>
+        void RelayoutStatusInner(int panelW)
+        {
+            int valueX = Metrics.Padding + 108;
+            // 右侧留 92 给「显示/隐藏」按钮（和原来一致）
+            int valueW = panelW - valueX - Metrics.Padding - 92;
+            if (valueW < 120) valueW = 120;
+
+            foreach (var v in new[] { _vExe, _vDir, _vStack, _vTz, _vLang, _vExit })
+                if (v != null) v.Width = valueW;
+
+            // TUN / DNS 行前面有徽章，值标签要再让位
+            if (_vTun != null) _vTun.Width = Math.Max(80, valueW - 80);
+            if (_vDns != null) _vDns.Width = Math.Max(80, valueW - 104);
+
+            if (_btnHideExit != null)
+                _btnHideExit.Left = panelW - 92;
+        }
+
+        /// <summary>日志区内部：文本框和底部按钮跟着面板走</summary>
+        void RelayoutLogInner()
+        {
+            int panelW = _secLog.Width;
+            int panelH = _secLog.Height;
+
+            if (_log != null)
+                _log.Size = new Size(panelW - Metrics.Padding * 2,
+                    Math.Max(40, panelH - 62));
+
+            int by = panelH - 34;
+
+            // 底部一排按钮：左边一个教程，右边五个
+            if (_btnTutorial != null) _btnTutorial.Top = by;
+
+            // 右侧按钮从右往左排，间距 6
+            int x = panelW - Metrics.Padding;
+            x -= _btnClearLog != null ? _btnClearLog.Width : 42;
+            if (_btnClearLog != null) { _btnClearLog.Left = x; _btnClearLog.Top = by; }
+            x -= 6 + (_btnDnsTest != null ? _btnDnsTest.Width : 84);
+            if (_btnDnsTest != null) { _btnDnsTest.Left = x; _btnDnsTest.Top = by; }
+            x -= 6 + (_btnElevate != null ? _btnElevate.Width : 128);
+            if (_btnElevate != null) { _btnElevate.Left = x; _btnElevate.Top = by; }
+            x -= 6 + (_btnDiagnose != null ? _btnDiagnose.Width : 72);
+            if (_btnDiagnose != null) { _btnDiagnose.Left = x; _btnDiagnose.Top = by; }
+            x -= 6 + (_btnTheme != null ? _btnTheme.Width : 44);
+            if (_btnTheme != null) { _btnTheme.Left = x; _btnTheme.Top = by; }
         }
 
         // =====================================================================
@@ -108,6 +233,7 @@ namespace ClashSwitch
             _statusLabel = new ToolStripStatusLabel("就绪") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
             bar.Items.Add(_statusLabel);
             Controls.Add(bar);
+            _statusBar = bar;
         }
         ToolStripStatusLabel _statusLabel;
 
@@ -117,8 +243,11 @@ namespace ClashSwitch
         void BuildStatusSection()
         {
             var sec = UI.Section("当前状态", Metrics.Gap, Metrics.Gap,
-                ClientSize.Width - Metrics.Gap * 3, 8 * Metrics.RowHeight + Metrics.Padding * 2);
+                ClientSize.Width - Metrics.Gap * 3, Metrics.StatusSectionH);
+            // 不再靠 Anchor 单独管宽度 —— Relayout() 会按客户区统一算
+            sec.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             Controls.Add(sec);
+            _secStatus = sec;
 
             int y = Metrics.Padding;
             int labelX = Metrics.Padding;
@@ -179,10 +308,11 @@ namespace ClashSwitch
         // =====================================================================
         void BuildActionSection()
         {
-            const int h = 250;
-            var sec = UI.Section("操作", Metrics.Gap, 246,
-                ClientSize.Width - Metrics.Gap * 3, h);
+            var sec = UI.Section("操作", Metrics.Gap, Metrics.Gap + Metrics.StatusSectionH + Metrics.Gap,
+                ClientSize.Width - Metrics.Gap * 3, Metrics.ActionSectionH);
+            sec.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             Controls.Add(sec);
+            _secAction = sec;
 
             int y = Metrics.Padding + 6;
             const int bigW = 250;
@@ -406,14 +536,20 @@ namespace ClashSwitch
             _btnV6Doc.Click += (s, e) => Ipv6Doc.Show(this);
             sec.Controls.Add(_btnV6Doc);
 
-            sec.Controls.Add(Hint("只关物理网卡，Clash 的 TUN 不动（机场 IPv6 节点仍可用）",
-                Metrics.Padding + 542, v6Y + 4, 380));
+            // IPv6 那行提示：宽度不能写死 380。
+            //
+            // 原来写死 380，起点是 Padding+542=556 → 右边缘 936，
+            // 而 940 宽窗口的客户区只有 924 → 超出 28px 被裁掉尾巴。
+            // 缩到 900 宽更惨（超出 68px）。
+            //
+            // 现在按面板实际宽度算，并把这行也交给 RelayoutLogInner 之外的地方管：
+            // 面板宽变化时宽度重算，保证不越界。
+            _lblV6Hint = Hint("只关物理网卡，Clash 的 TUN 不动",
+                Metrics.Padding + 542, v6Y + 4, 200);
+            sec.Controls.Add(_lblV6Hint);
 
-            // 操作区变高了
-            sec.Size = new Size(sec.Width, 312);
-
-            // 操作区高度要够
-            sec.Size = new Size(sec.Width, 282);
+            // 操作区高度已由 Metrics.ActionSectionH 统一给，这里不再二次改尺寸。
+            // （原来有两行互相覆盖：先设 312 又设 282，纯属历史遗留）
         }
 
         static Label Hint(string text, int x, int y, int w)
@@ -435,21 +571,25 @@ namespace ClashSwitch
         // =====================================================================
         void BuildLogSection()
         {
-            // 日志区占满剩余高度。
-            // 不能用 Metrics.WindowH（那是「期望」尺寸），
-            // 必须用窗口实际高度 —— 小屏上窗口被压缩过。
-            int top = 566;
-            int h = Math.Max(120, ClientSize.Height - top - Metrics.Gap * 2);
+            // 位置和高度由 Relayout() 按客户区实时算 ——
+            // 这里只给一个初值，避免构造期间尺寸为 0。
+            int top = Metrics.Gap + Metrics.StatusSectionH + Metrics.Gap +
+                      Metrics.ActionSectionH + Metrics.Gap;
+            int h = Math.Max(Metrics.LogSectionMinH,
+                ClientSize.Height - top - (22 + Metrics.Gap));
+
             var sec = UI.Section("日志", Metrics.Gap, top,
                 ClientSize.Width - Metrics.Gap * 3, h);
-            sec.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            sec.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             Controls.Add(sec);
+            _secLog = sec;
 
             _log = new RichTextBox
             {
                 Location = new Point(Metrics.Padding, 22),
                 Size = new Size(sec.Width - Metrics.Padding * 2, h - 62),
-                Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
+                // 尺寸由 RelayoutLogInner 统一管，不靠 Anchor（会双重调整）
+                Anchor = AnchorStyles.Top | AnchorStyles.Left,
                 BackColor = Skin.Cur.Bg0,
                 ForeColor = Skin.Cur.TextSecondary,
                 Font = Fonts.Mono,
@@ -469,33 +609,32 @@ namespace ClashSwitch
             _btnTutorial.Click += (s, e) => Tutorial.Show(this);
             sec.Controls.Add(_btnTutorial);
 
-            _btnDiagnose = UI.Button("诊断", sec.Width - 348, by, 72, 24);
+            // 右侧按钮的 Left 由 RelayoutLogInner 从右往左排，
+            // 这里给初值只是为了让构造期不为 0。
+            _btnDiagnose = UI.Button("诊断", 0, by, 72, 24);
             _btnDiagnose.Click += (s, e) => RunDiagnosis(true);
             sec.Controls.Add(_btnDiagnose);
 
-            _btnElevate = UI.Button("以管理员身份重启", sec.Width - 268, by, 128, 24);
+            _btnElevate = UI.Button("以管理员身份重启", 0, by, 128, 24);
             _btnElevate.BackColor = Skin.Cur.WarningDim;
             _btnElevate.ForeColor = Skin.Cur.Warning;
             _btnElevate.Click += (s, e) => RelaunchElevated();
             sec.Controls.Add(_btnElevate);
 
-            _btnDnsTest = UI.Button("DNS 检测", sec.Width - 132, by, 84, 24);
+            _btnDnsTest = UI.Button("DNS 检测", 0, by, 84, 24);
             _btnDnsTest.Click += (s, e) => OpenUrl("https://ip.net.coffee/dns/");
             sec.Controls.Add(_btnDnsTest);
 
-            _btnTheme = UI.Button(Core.ThemeName == "dark" ? "亮色" : "暗色",
-                sec.Width - 396, by, 44, 24);
+            _btnTheme = UI.Button(Core.ThemeName == "dark" ? "亮色" : "暗色", 0, by, 44, 24);
             _btnTheme.Click += (s, e) => ToggleTheme();
             sec.Controls.Add(_btnTheme);
 
-            _btnClearLog = UI.Button("清空", sec.Width - 42, by, 42, 24);
+            _btnClearLog = UI.Button("清空", 0, by, 42, 24);
             _btnClearLog.Click += (s, e) => _log.Clear();
             sec.Controls.Add(_btnClearLog);
 
-            foreach (var b in new[] { _btnDiagnose, _btnElevate, _btnDnsTest, _btnClearLog, _btnTheme })
-                b.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
-
-            _btnTutorial.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+            // 不再用 Anchor —— 位置全部由 RelayoutLogInner 排，
+            // 免得 Anchor 和手工定位互相打架（那正是原来错位的来源之一）。
         }
     }
 }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
@@ -56,13 +56,44 @@ namespace ClashSwitch
         {
             try
             {
-                var rgn = CreateRoundRectRgn(0, 0, form.Width + 1, form.Height + 1,
+                // 用**客户区**尺寸，不是 form.Width/Height。
+                //
+                // form.Width 含左右边框（各约 8px）、Height 含标题栏和底边框，
+                // 用它算圆角区域会把窗口裁得比实际小 —— 表现为右下角缺一块，
+                // 而且拉伸时越来越明显。
+                //
+                // 这是原来就有的 bug，只是启动时窗口不大、差 16px 不明显，
+                // 一拖大就露馅。
+                var cs = form.ClientSize;
+                if (cs.Width <= 0 || cs.Height <= 0) return;
+
+                var rgn = CreateRoundRectRgn(0, 0, cs.Width + 1, cs.Height + 1,
                     radius * 2, radius * 2);
                 if (rgn != IntPtr.Zero)
                     SetWindowRgn(form.Handle, rgn, true);
                 // 注意：SetWindowRgn 成功后系统接管 rgn，不能 DeleteObject
             }
             catch { }
+        }
+
+        /// <summary>
+        /// 窗口尺寸变了之后重新算圆角区域。
+        ///
+        /// ## 为什么必须有这个
+        ///
+        /// 原来只在启动时 ApplyCorners 一次，区域是按**当时的窗口尺寸**算死的。
+        /// 之后用户把窗口拖大，裁剪区域还是启动时那么大 ——
+        /// 超出的部分被 SetWindowRgn 裁掉（表现为窗口「长不大」、
+        /// 或者大片区域变黑/不刷新），往回缩也别扭。
+        ///
+        /// 这就是「窗口拖拽变大变小有问题」的直接原因。
+        /// Win11 走 DWM 原生圆角，不需要区域，直接跳过。
+        /// </summary>
+        public static void RefreshCorners(Form form, int radius)
+        {
+            if (form == null || form.Handle == IntPtr.Zero) return;
+            if (IsWin11()) return;      // DWM 自己会跟着尺寸变，不用管
+            ApplyRegion(form, radius);
         }
 
         // ---- 标题栏跟随主题 ----

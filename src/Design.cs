@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -147,8 +147,30 @@ namespace ClashSwitch
         // 底部按钮被任务栏盖住。
         public const int WindowW = 940;      // 期望宽度
         public const int WindowH = 900;      // 期望高度
-        public const int MinW = 820;         // 最小宽度
-        public const int MinH = 600;         // 最小高度（再小就不可用了）
+
+        // ---- 最小尺寸由内容反推，不能凭感觉给 ----
+        //
+        // 原来是拍脑袋的 820 / 600，实测缩到那个尺寸：
+        //   · 820 宽：一批控件溢出 6~148px 被裁掉（「只关物理网卡…」超出 148px）
+        //   · 600 高：日志面板 top 是写死的 566，整个跑到窗口外面看不见了
+        //
+        // 现在的数值是量出来的：
+        //
+        //   宽度：操作区最右的内容是「自动修复」复选框
+        //         右边缘 = Padding(14) + 730 + 84 = 828
+        //         加面板右侧 Padding(14) → 面板需 842
+        //         面板宽 = 客户区 - Gap*3(24) → 客户区需 866
+        //         加左右边框约 16 → 窗口约 882，取 900 留余量
+        //
+        //   高度：Gap(8)+状态(236)+Gap(8)+操作(282)+Gap(8)+日志最小(120)
+        //         +Gap(8)+状态栏(22)+标题栏边框(39) ≈ 731，取 760（日志约 4 行）
+        public const int MinW = 900;
+        public const int MinH = 760;
+
+        /// <summary>三个面板的固定高度（日志区吃剩余空间）</summary>
+        public const int StatusSectionH = 236;
+        public const int ActionSectionH = 282;
+        public const int LogSectionMinH = 120;
 
         /// <summary>
         /// 按当前屏幕算一个合适的窗口尺寸。
