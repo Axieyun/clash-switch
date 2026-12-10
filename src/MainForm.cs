@@ -1644,36 +1644,38 @@ namespace ClashSwitch
                 var psi = new ProcessStartInfo
                 {
                     FileName = Application.ExecutablePath,
+                    // 打标记：让新实例知道自己是「提权重启交接」来的，
+                    // 单实例检查要给它让路（而不是把它当第二个实例踢掉）。
+                    Arguments = Core.RelaunchFlag,
                     WorkingDirectory = Path.GetDirectoryName(Application.ExecutablePath),
                     UseShellExecute = true,
                     Verb = "runas",
                 };
-                var child = Process.Start(psi);
+                Process.Start(psi);
+                Core.RelaunchLog("旧实例：已拉起新实例（带交接标记），立刻退出，不等子进程");
 
-                // ---- 交接：等新实例真的把窗口建出来，再退自己 ----
+                // ---- 交接：启动完立刻退，**绝对不要在这里等子进程** ----
                 //
-                // 原来这里直接 Teardown() + Application.Exit()。
-                // 问题是新旧两个实例有一段时间并存，而单实例检查（看进程名 + 启动时间）
-                // 会让**后启动的那个**认为自己是第二实例从而退出 ——
-                // 如果旧实例退得比新实例的检查更早，就没问题；
-                // 但如果旧实例退出时进程表还没刷新，新实例可能看到「有个更早的」
-                // 就自己退了，表现就是「点了重启，两个都没了」。
+                // ## 这里出过一个严重事故（v4.9.2 修的）
                 //
-                // 现在显式等新实例进入响应状态（最多 15 秒）。
-                // 等不到也不算失败 —— 用户可能机器慢，不能因为等不到就把两个都干掉。
-                if (child != null)
-                {
-                    try
-                    {
-                        // WaitForInputIdle 在 UAC 提权的子进程上可能返回 false（
-                        // 跨完整性级别拿不到消息队列），所以只当加速用，不当判据。
-                        child.WaitForInputIdle(8000);
-                    }
-                    catch { }
-                }
-
-                // 用 Application.Exit() 而不是 Close()：跳过所有 FormClosing 逻辑，
-                // 确保进程真的结束（含消息循环）。
+                // v4.6.1 我在这里加过 `child.WaitForInputIdle(8000)`，
+                // 想「等新实例把窗口建出来再退自己」。结果是**两个都没了**：
+                //
+                //   0.0s  旧实例 Process.Start → 新实例已经开始跑
+                //   0.0s  旧实例卡在 WaitForInputIdle（跨 UAC 完整性级别，
+                //         拿不到子进程消息队列，只能干等到 8 秒超时）
+                //   0.0s  新实例做单实例检查：看到「有个启动更早的」→ owned=false
+                //   5.0s  新实例等满 5 秒（25×200ms），旧实例还活着 → 静默退出
+                //   8.0s  旧实例超时 → Teardown + Exit
+                //   8.0s  两个都没了，桌面上一个 ClashSwitch 都没有
+                //
+                // 用户看到的就是「点完等了几秒，然后闪退，没有新进程」。
+                //
+                // 教训：**提权交接不要试图"确认对端起来了"**。
+                // 你没有任何可靠手段确认一个高完整性级别进程真的起了 GUI，
+                // 等它只会把自己拖死。正确做法是各让一步：
+                //   · 旧实例：启动完立刻退（本处）
+                //   · 新实例：知道自己是交接来的，耐心等旧实例退干净（见 Program.Main）
                 Teardown();
                 Application.Exit();
             }

@@ -296,7 +296,52 @@ namespace ClashSwitch
             return Path.Combine(dir, "settings.ini");
         }
 
-        public const string Version = "4.9.1";
+        public const string Version = "4.9.2";
+
+        /// <summary>
+        /// 「我是一次提权重启交接过来的」标记。
+        ///
+        /// 旧实例启动新实例时把这个参数传过去，新实例据此知道：
+        /// 现在系统里那个「启动更早的 ClashSwitch」是**正在退出的上一任**，
+        /// 应该耐心等它退干净、然后接管，而不是把自己当第二个实例踢掉。
+        ///
+        /// 不加这个标记的话，提权重启就是纯靠时序赌 —— 赌旧实例退得比
+        /// 新实例的 5 秒等待更快。实测赌输过：两个都没起来（见 RelaunchElevated）。
+        /// </summary>
+        public const string RelaunchFlag = "--elevated-relaunch";
+
+        /// <summary>
+        /// 提权重启的交接日志。
+        ///
+        /// 这个流程已经坏过两次（v4.6.1 加了 WaitForInputIdle 导致双杀），
+        /// 而它的失败表现是「什么都没了」—— 用户看不见任何提示，
+        /// 我也拿不到任何现场。所以两边各写一行，下次坏的时候有据可查。
+        ///
+        /// 文件：%LOCALAPPDATA%\ClashSwitch\relaunch.log（只保留最近 40 行）
+        /// </summary>
+        public static void RelaunchLog(string msg)
+        {
+            try
+            {
+                var dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ClashSwitch");
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                var p = Path.Combine(dir, "relaunch.log");
+
+                var lines = new List<string>();
+                if (File.Exists(p))
+                {
+                    try { lines.AddRange(File.ReadAllLines(p, Encoding.UTF8)); } catch { }
+                }
+                lines.Add(DateTime.Now.ToString("MM-dd HH:mm:ss.fff") +
+                          "  [pid " + Process.GetCurrentProcess().Id + "]  " + msg);
+                while (lines.Count > 40) lines.RemoveAt(0);
+
+                File.WriteAllLines(p, lines.ToArray(), new UTF8Encoding(false));
+            }
+            catch { }
+        }
 
         // 查 GitHub 最新 release。失败静默 —— 网络不通不该打扰用户。
         public static async Task<string> GetLatestVersionAsync()
@@ -2765,6 +2810,25 @@ namespace ClashSwitch
         [STAThread]
         static void Main(string[] args)
         {
+            // ---- 先把内部标记摘出来 ----
+            //
+            // Core.RelaunchFlag 是「我是提权重启交接来的」暗号，
+            // 不是给用户用的 CLI 参数。必须先摘掉再判断 args.Length，
+            // 否则它会被当成命令行模式、直接进 CLI 分支然后什么都不显示就退出。
+            bool elevatedRelaunch = false;
+            if (args != null && args.Length > 0)
+            {
+                var keep = new List<string>();
+                foreach (var x in args)
+                {
+                    if (string.Equals(x, Core.RelaunchFlag, StringComparison.OrdinalIgnoreCase))
+                        elevatedRelaunch = true;
+                    else
+                        keep.Add(x);
+                }
+                args = keep.ToArray();
+            }
+
             // ---- 命令行模式（自检 / 排错，不弹窗）----
             if (args != null && args.Length > 0)
             {
@@ -3204,9 +3268,20 @@ namespace ClashSwitch
 
             if (!owned)
             {
-                // 提权重启时新实例比旧实例晚启动几十毫秒，旧实例正在退。
-                // 给它一点时间，不要弹窗打断用户。
-                for (int i = 0; i < 25; i++)
+                // 已有一个启动更早的实例在跑。两种可能，处理方式完全不同：
+                //
+                //   A. 普通双击 —— 上一个还没退，这次是多余的。等 5 秒就放弃。
+                //
+                //   B. 提权重启交接（带 Core.RelaunchFlag）——
+                //      那个「更早的」是**正在退出的上一任**，我就是接班的。
+                //      这里必须耐心等它退干净，等不到也要接管：
+                //      宁可多一个实例，也绝不能一个都不剩。
+                //
+                // 原来只有 A 的逻辑、固定 5 秒，而旧实例在 WaitForInputIdle 上
+                // 会卡 8 秒 —— 于是新实例 5 秒就先自杀，旧实例 8 秒后也退了，
+                // 两个都没了。这就是「点完重启，等几秒，闪退，没新进程」。
+                int tries = elevatedRelaunch ? 100 : 25;   // 20 秒 / 5 秒
+                for (int i = 0; i < tries; i++)
                 {
                     System.Threading.Thread.Sleep(200);
                     try
@@ -3226,7 +3301,16 @@ namespace ClashSwitch
                     }
                     catch { }
                 }
+
+                // 交接来的实例：等不到也硬接管。
+                //
+                // 上一任在发完 Process.Start 之后只剩 Teardown + Exit 两行，
+                // 正常几十毫秒就没了。20 秒还没走的，只可能是它卡死了 ——
+                // 那时候接管比留用户一个空桌面强。
+                if (!owned && elevatedRelaunch) owned = true;
             }
+
+            Core.RelaunchLog("新实例：交接标记=" + elevatedRelaunch + "  接管=" + owned);
 
             if (!owned)
             {
