@@ -331,6 +331,10 @@ $r.R - $r.L                  # 报 op_Subtraction
 | v4.2.0 | 启动自检 | 慢操作必须并发 + 不 await |
 | v4.3.0 | 出口探测提速 6 倍 | Tor 列表同步下载是瓶颈 |
 | **v4.4.0** | **Scamalytics 交叉验证** | **读对方给的标签，别自己推数字** |
+| v4.5.0 | 节点体检（跟随模式） | Clash Plus 没有外部控制器开关，扫 app.so 确认 |
+| v4.5.1 | 跟随模式上线 | 猜错前先看目标程序的二进制 |
+| **v4.6.0** | **节点体检用 config.yaml 凭据实测** | **用户一句「直接拿配置文件测」点破了整条路** |
+| **脱敏事故** | **重建整个仓库** | **节点 IP 是凭证级隐私；删文件≠删历史** |
 
 ---
 
@@ -429,5 +433,156 @@ cd E:\ai_agent\clash-switch
   否则用户看到「极高风险」却不知道依据，反而会怀疑程序在瞎报
 
 所以输出是三行：源 A、源 B、交叉验证 + 分歧明细。
-`192.0.2.61` 的实测：ip-api 说「VPN/代理」，Scamalytics 说「Tor 出口 + 两个黑名单」，
+`192.0.2.61`（占位符） 的实测：ip-api 说「VPN/代理」，Scamalytics 说「Tor 出口 + 两个黑名单」，
 综合「极高」—— 单看本地规则根本判不出是 Tor，这才是加第二个源的意义。
+
+---
+
+## 九、v4.6.0：把节点 IP 写进公开仓库（最严重的一次失误）
+
+> 这一节单独写，因为它的后果不是「功能不好用」，而是**用户的真实身份可能被定位**。
+
+### 9.1 节点 IP 属于凭证级隐私，不是「示例数据」
+
+写文档时很自然会把实测结果贴上去：
+
+```
+实测（代理出口 <A> 日本）：
+ICE candidate 6 条，srflx = <B>   ← 真实 IP
+```
+
+这两行里：
+
+- `<A>` = 用户机场的落地节点
+- `<B>` = **用户家里的宽带 IP**
+
+后者能直接定位到一个小区。而它在公开仓库里挂了 4 天，被 108 个独立访客看过。
+
+**判据：任何 `x.x.x.x` 形式的公网地址，在写进文档/代码注释/提交信息前，
+先问「这是谁的」。别人的、或者能反向关联到某个具体人的，一律换成占位符。**
+
+只有这几类可以保留：`1.1.1.1` / `8.8.8.8` / `223.5.5.5` / `119.29.29.29` /
+`114.114.114.114` 这类公共 DNS —— 它们是产品配置，不是隐私。
+
+替换目标用 RFC 5737 文档网段：
+
+| 用途 | 网段 |
+|---|---|
+| 任意示例 | `192.0.2.0/24` |
+| 节点 A / B / C | `198.51.100.0/24` |
+| 「我的出口」 | `203.0.113.0/24` |
+
+### 9.2 检查压缩包里有没有泄露，不能搜原始字节
+
+第一次检查发行版 zip 时我这么做的：
+
+```powershell
+$bytes = [IO.File]::ReadAllBytes($zip)
+$txt = [Text.Encoding]::ASCII.GetString($bytes)
+if ($txt.Contains($ip)) { ... }
+```
+
+**结果全部「干净」—— 全部误判。** zip 是 DEFLATE 压缩的，明文字符串在里面根本
+不会以原样出现。
+
+正确做法是解压每个条目再搜：
+
+```powershell
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$za = [System.IO.Compression.ZipFile]::OpenRead($zip)
+foreach ($e in $za.Entries) {
+  if ($e.Length -gt 3MB) { continue }
+  $sr = New-Object System.IO.StreamReader($e.Open())
+  $t = $sr.ReadToEnd(); $sr.Close()
+  foreach ($bad in $badList) { if ($t.Contains($bad)) { ... } }
+}
+$za.Dispose()
+```
+
+这一个错误让 15 个发行版的 zip（内含完整 README）在 GitHub 上多挂了两小时。
+
+### 9.3 「脱敏」不等于「换掉 IP」
+
+第一版脱敏只替换了 IP，漏了这些同样能定位的东西：
+
+| 漏项 | 例子 | 为什么危险 |
+|---|---|---|
+| 机场节点域名 | `<节点名>.<机场域名>.cc` | 反查域名就知道是哪个机场 |
+| 机场广告位域名 | `<广告位>.<分发域名>.shop` | 同上，还能找到机场的推广渠道 |
+| 订阅 UUID | 一长串 uuid | 直接等于订阅凭证 |
+| 代理商商品名 | 某住宅代理品牌名 | Scamalytics 可查，能反推到具体租户 |
+| 省市运营商 | 「<某省>移动」「<某省>电信」「城市名」 | 缩小到市级 |
+
+**完整清单要对着「能定位到一个人」来列，而不是对着「像 IP 的东西」。**
+
+### 9.4 git 历史：删文件 ≠ 删数据
+
+`git rm` + commit 之后，旧内容仍然在历史里，通过旧 commit SHA 能直接访问：
+
+```
+https://raw.githubusercontent.com/<user>/<repo>/<old-sha>/README.md
+```
+
+我把工作区清干净、把 15 个 zip 删掉之后，远端 31 个 tag 和全部旧提交仍然可访问。
+
+**唯一彻底的解法是重建仓库**（这次最终采用）：
+
+1. 本地 `git checkout --orphan clean && git add -A && git commit`（单一干净提交）
+2. 删掉所有 tag、所有分支、`git gc --prune=now`
+3. 在 GitHub 上删除整个仓库
+4. 新建同名仓库，推这唯一一个提交
+
+`git filter-repo` 只改写历史，不解决「旧 SHA 被缓存/被 fork」的问题。
+
+### 9.5 删仓库需要 `delete_repo` 权限，而且必须本人在浏览器里点
+
+`gh auth refresh -h github.com -s delete_repo` 会输出一次性验证码并要求打开
+<https://github.com/login/device>。这个流程**必须用户本人在浏览器完成**：
+
+- 复制验证码 → 粘贴 → Continue → **点 Authorize 按钮**
+- 只回复「授权了」但没有真的点按钮，token scope 不会变（`gh auth status` 里
+  仍然只有 `gist, read:org, repo`）
+
+可用的判据：`gh auth status` 的 `Token scopes` 里必须出现 `delete_repo`。
+
+### 9.6 About 区不是 README 的附属品，要单独配
+
+新建仓库 defaults 全是空的：description、website、topics 都没有。
+
+```powershell
+gh api -X PATCH repos/<owner>/<repo> -f description="..." -f homepage="..."
+```
+
+**设置 topics 时有个 BOM 坑**：PowerShell 的 `Set-Content -Encoding UTF8` 会写 BOM，
+把 JSON 交给 `--data-binary` 会得到 `400 Problems parsing JSON`。
+用 Python `open(..., encoding='utf-8', newline='')` 写才不带 BOM。
+
+### 9.7 重建仓库后，必须重验所有「已经做过」的改动
+
+这次最讽刺的一处：我在旧仓库上加了「文中 IP 全是占位符」的声明，
+然后删库重建 —— **那段声明没被 apply 进去，而我却对外说「加了」**。
+用户问了一句「README 是最新更新了吗」，才发现远端少了 8 行。
+
+原因是当时的插入脚本按 `## 出口 IP 画像` 这个标题找锚点，
+重建后的 README 结构变了，`str.replace` 静默没命中（用了 `if anchor in s` 但没有断言）。
+
+**两条规矩：**
+
+1. 脚本里替换文档要有 `assert anchor in s`，不能静默跳过
+2. **重建/迁移仓库之后，把「本次会话声称做过的所有事」对着远端逐条重验一遍**
+
+### 9.8 顺带清掉的合规问题
+
+`downloads/ClashPlus-1.2.6-x64-setup.exe` 是第三方**闭源商业软件**（`All rights reserved`），
+34 MB 未签名二进制，在 MIT 仓库里放了很久。
+
+再分发不构成任何授权，而且它是发行版 zip 膨胀到 34 MB 的唯一原因。
+移除后 zip 降到 1 MB。改成只给官网链接的说明。
+
+### 9.9 一句话
+
+> **写文档前先问「这个数字是谁的」。**
+>
+> **删文件不等于删历史；要真的收回去，只能重建仓库。**
+>
+> **重建之后，把所有「已经完成」的清单对着线上重验一遍。**
