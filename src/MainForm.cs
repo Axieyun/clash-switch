@@ -42,6 +42,10 @@ namespace ClashSwitch
                 _chkWatch.Checked = true;   // 触发 ToggleWatch
             }
 
+            // 心跳：用户在 Clash Plus 里换节点/改配置时，这边不会收到通知，
+            // 必须自己定时刷，否则面板会一直挂着旧状态（尤其出口 IP）。
+            StartHeartbeat();
+
             await CheckForUpdatesAsync();
 
             // ---- 启动自检（后台跑，不 await，不拖慢界面）----
@@ -431,6 +435,20 @@ namespace ClashSwitch
         // =====================================================================
         void RefreshStatus()
         {
+            RefreshStatus(true);
+        }
+
+        /// <summary>
+        /// 刷新「当前状态」面板。
+        ///
+        /// 拆成两段是为了心跳：
+        ///   · 本地配置（Clash 的 json/yaml + 网卡）—— 纯本地读，几毫秒，
+        ///     心跳每次都刷，用户在 Clash Plus 里改了配置这边立刻能看到
+        ///   · 出口 IP —— 走网络（一次 1~2 秒），不能每 4 秒来一发，
+        ///     由 HeartbeatAsync 降到约 12 秒一次
+        /// </summary>
+        void RefreshStatus(bool withExit)
+        {
             try
             {
                 var s = Core.GetStatus();
@@ -480,11 +498,127 @@ namespace ClashSwitch
                 _statusLabel.ForeColor = elevated ? Skin.Cur.Success : Skin.Cur.Warning;
                 _btnElevate.Visible = !elevated;
 
-                var _ignored = RefreshExitAsync();
+                if (withExit)
+                {
+                    var _ignored = RefreshExitAsync();
+                }
             }
             catch (Exception ex)
             {
                 LogErr("刷新状态失败: " + ex.Message);
+            }
+        }
+
+        // =====================================================================
+        // 心跳刷新
+        //
+        // ## 为什么需要
+        //
+        // 用户在 Clash Plus 里换了节点 / 改了 TUN 设置，本程序不会收到任何通知 ——
+        // 面板一直显示旧状态。最容易误导的是「出口 IP」：节点换了，
+        // 面板还挂着上一个国家的 IP，用户会以为自己没切成功，
+        // 或者反过来以为自己切成功了。
+        //
+        // ## 怎么跳
+        //
+        // 4 秒一拍，每拍刷本地配置（便宜）；
+        // 出口 IP 走网络，降到每 3 拍（约 12 秒）一次。
+        // 出口 IP 真的变了才写一行日志，否则静默 —— 不刷屏。
+        //
+        // 跳过的情况：上一拍还没跑完、窗口收在托盘、节点体检正在跑
+        // （体检会故意切十几个节点，这时刷 IP 全是噪音）。
+        // =====================================================================
+        System.Windows.Forms.Timer _beatTimer;
+        bool _beatBusy;
+        int _beatCount;
+
+        /// <summary>上一次成功读到的出口 IP，用来判断「换节点了」</summary>
+        string _lastExitKey;
+
+        void StartHeartbeat()
+        {
+            if (_beatTimer != null) return;
+            _beatTimer = new System.Windows.Forms.Timer { Interval = 4000 };
+            _beatTimer.Tick += async (s, e) => await HeartbeatAsync();
+            _beatTimer.Start();
+        }
+
+        void StopHeartbeat()
+        {
+            if (_beatTimer == null) return;
+            _beatTimer.Stop();
+            _beatTimer.Dispose();
+            _beatTimer = null;
+        }
+
+        async Task HeartbeatAsync()
+        {
+            if (_beatBusy) return;
+            if (IsDisposed || Disposing) return;
+            // 收在托盘时停跳：看不见的东西没必要每 4 秒读一次配置、每 12 秒发一次请求。
+            // 恢复窗口时 VisibleChanged 会立刻补刷一次（见构造函数）。
+            if (!Visible) return;
+            if (WindowState == FormWindowState.Minimized) return;
+            if (NodeScan.Running) return;
+
+            _beatBusy = true;
+            try
+            {
+                // 本地配置：每拍都刷
+                RefreshStatus(false);
+
+                // 出口 IP：降频到约 12 秒
+                _beatCount++;
+                if (_beatCount % 3 != 0) return;
+
+                await BeatExitAsync();
+            }
+            catch { }
+            finally { _beatBusy = false; }
+        }
+
+        /// <summary>
+        /// 静默刷新出口 IP。
+        ///
+        /// 和 RefreshExitAsync 的区别：
+        ///   · 不清空 _exit（清空会让面板闪成「查询中…」）
+        ///   · 只有 IP 真的变了才写日志
+        /// </summary>
+        async Task BeatExitAsync()
+        {
+            var manual = _txtCountry.Text.Trim();
+            ExitInfo r = null;
+            string err = null;
+
+            try
+            {
+                r = await Task.Run(() =>
+                    Core.GetExitInfo(null, string.IsNullOrEmpty(manual) ? null : manual));
+            }
+            catch (Exception ex)
+            {
+                err = "查询失败: " + ex.Message;
+            }
+
+            if (IsDisposed || Disposing) return;
+
+            var newKey = (err ?? "") + "|" +
+                         (r == null ? "" : (r.Ip + "|" + r.Country + "|" + r.City + "|" + (r.Ok ? "1" : "0")));
+            var hadPrev = !string.IsNullOrEmpty(_lastExitKey);
+            var changed = hadPrev && newKey != _lastExitKey;
+
+            _lastExitKey = newKey;
+            _exit = r;
+            _exitError = err;
+            RenderExit();
+            RunDiagnosis();
+
+            if (changed && r != null && r.Ok)
+            {
+                var who = Core.MaskIp(r.Ip);
+                if (!string.IsNullOrEmpty(r.Country)) who += "  " + r.Country;
+                if (!string.IsNullOrEmpty(r.City)) who += " " + r.City;
+                Log("出口 IP 变化 → " + who + "（可能换了节点）", Skin.Cur.Info);
             }
         }
 
@@ -1566,6 +1700,7 @@ namespace ClashSwitch
         void Teardown()
         {
             try { StopWatch(); } catch { }
+            try { StopHeartbeat(); } catch { }
 
             // 节点体检的跟随计时器 —— 原来漏了。
             //

@@ -274,6 +274,20 @@ namespace ClashSwitch
         public static int WatchIntervalIndex = 1;   // 0=30秒 1=1分钟 2=5分钟 3=15分钟
         public static string ThemeName = "dark";
 
+        /// <summary>
+        /// 改完配置后不重启 Clash（默认开）。
+        ///
+        /// ## 为什么默认改成 true
+        ///
+        /// 重启 Clash 会掐断当前所有连接，正在下载 / 看视频 / 开会的人直接被断一次。
+        /// 而绝大多数配置改动（DNS、TUN 栈）本来就只在下次启动时生效，
+        /// 立刻重启并不会让用户更快看到效果 —— 只是让他断一次网。
+        ///
+        /// 所以默认不重启，需要立刻生效的人自己取消勾选。
+        /// 会持久化：用户改过一次之后按他的选择走。
+        /// </summary>
+        public static bool SkipRestart = true;
+
         static string SettingsPath()
         {
             var dir = Path.Combine(
@@ -282,7 +296,7 @@ namespace ClashSwitch
             return Path.Combine(dir, "settings.ini");
         }
 
-        public const string Version = "4.7.0";
+        public const string Version = "4.8.0";
 
         // 查 GitHub 最新 release。失败静默 —— 网络不通不该打扰用户。
         public static async Task<string> GetLatestVersionAsync()
@@ -348,6 +362,8 @@ namespace ClashSwitch
                     {
                         ThemeName = (v == "light") ? "light" : "dark";
                     }
+                    else if (k == "skip_restart")
+                        SkipRestart = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                 }
             }
             catch { }
@@ -370,6 +386,7 @@ namespace ClashSwitch
                 sb.AppendLine("startup_check=" + (StartupCheck ? "1" : "0"));
                 sb.AppendLine("watch_interval=" + WatchIntervalIndex);
                 sb.AppendLine("theme=" + ThemeName);
+                sb.AppendLine("skip_restart=" + (SkipRestart ? "1" : "0"));
                 File.WriteAllText(p, sb.ToString(), new UTF8Encoding(false));
                 return true;
             }
@@ -448,7 +465,7 @@ namespace ClashSwitch
             // 为什么先问 Claude 自己，而不是 ipinfo/ip-api：
             // Claude 走自己的线路，可能和通用出口完全不同。实测过：
             //   通用出口（IPv4）  203.0.113.45        → 日本东京
-            //   Claude 出口（IPv6）2406:da14:6d9:7d00:… → 韩国仁川
+            //   Claude 出口（IPv6）2001:db8:a1b2:c3d4:… → 韩国仁川
             // 只看通用出口就会得出「时区语言都对了」的结论，
             // 但网页一测就报不对 —— 因为网页看的是 Claude 那条线路。
             //
@@ -1460,8 +1477,6 @@ namespace ClashSwitch
             Language,       // 浏览器语言恢复跟随系统
             WebRtc,         // WebRTC 策略移除
             Dns,            // Clash DNS 恢复国内
-            Tun,            // 关闭 TUN
-            Proxy,          // 关闭系统代理
         }
 
         public static string RestoreTargetName(RestoreTarget t)
@@ -1472,8 +1487,6 @@ namespace ClashSwitch
                 case RestoreTarget.Language: return "浏览器语言恢复跟随系统";
                 case RestoreTarget.WebRtc: return "移除 WebRTC 防泄漏策略";
                 case RestoreTarget.Dns: return "Clash DNS 恢复国内";
-                case RestoreTarget.Tun: return "关闭 TUN";
-                case RestoreTarget.Proxy: return "关闭系统代理";
                 default: return t.ToString();
             }
         }
@@ -1497,14 +1510,6 @@ namespace ClashSwitch
                 case RestoreTarget.Dns:
                     log("还原 Clash DNS → 国内");
                     return WriteClashConfig(SwitchMode.Local, log);
-
-                case RestoreTarget.Tun:
-                    log("关闭 TUN");
-                    return SetTunOnly(false, log);
-
-                case RestoreTarget.Proxy:
-                    log("关闭系统代理");
-                    return SetSystemProxy(false, log);
 
                 default:
                     log("未知的还原目标");

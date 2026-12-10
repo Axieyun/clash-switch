@@ -86,6 +86,16 @@ namespace ClashSwitch
                 // 圆角裁剪区域必须跟着尺寸重算，否则拖大后多出来的部分会被裁掉
                 RefreshWindowCorners();
             };
+
+            // 从托盘恢复时立刻补刷一次状态。
+            // 收在托盘期间心跳是停的（见 HeartbeatAsync 的 !Visible 判断），
+            // 如果不等这一下，用户点开窗口会先看到最长 4 秒的旧数据。
+            VisibleChanged += (s, e) =>
+            {
+                if (!Visible) return;
+                try { Relayout(); } catch { }
+                try { RefreshStatus(); } catch { }
+            };
         }
 
         // =====================================================================
@@ -359,6 +369,14 @@ namespace ClashSwitch
             _chkLang = UI.Check("不改浏览器语言", Metrics.Padding + 136, optY, 150);
             _chkHttpOnly = UI.Check("界面保持中文（只改 HTTP 头）", Metrics.Padding + 292, optY, 250);
             _chkNoRestart = UI.Check("不重启 Clash", Metrics.Padding + 548, optY, 130);
+            // 默认勾选（见 Core.SkipRestart 的注释：重启会掐断用户正在用的连接）。
+            // 用户取消勾选后会被记住，下次按他的选择来。
+            _chkNoRestart.Checked = Core.SkipRestart;
+            _chkNoRestart.CheckedChanged += (s, e) =>
+            {
+                Core.SkipRestart = _chkNoRestart.Checked;
+                Core.SaveSettings();
+            };
             sec.Controls.AddRange(new Control[] { _chkTz, _chkLang, _chkHttpOnly, _chkNoRestart });
 
             // 手动国家
@@ -450,6 +468,12 @@ namespace ClashSwitch
             sec.Controls.Add(_chkAutoHeal);
 
             // 单项还原行
+            //
+            // 原来还有「关 TUN」和「关系统代理」两个按钮，已删掉：
+            // 它们和主按钮区的「本地直连模式」功能重叠（那个本来就是
+            // 关 TUN + 关系统代理 + 国内 DNS 一整套），
+            // 单独留着两个只关一半的按钮反而容易让人点错 ——
+            // 点了「关 TUN」但系统代理还开着，状态更乱。
             int ry = wr + 32;
             sec.Controls.Add(UI.Caption("单项还原", Metrics.Padding, ry, 62));
             var restores = new[]
@@ -458,8 +482,6 @@ namespace ClashSwitch
                 Tuple.Create("语言→系统", Core.RestoreTarget.Language, 86),
                 Tuple.Create("WebRTC 关闭", Core.RestoreTarget.WebRtc, 100),
                 Tuple.Create("DNS→国内", Core.RestoreTarget.Dns, 86),
-                Tuple.Create("关 TUN", Core.RestoreTarget.Tun, 74),
-                Tuple.Create("关系统代理", Core.RestoreTarget.Proxy, 88),
             };
             int bx = Metrics.Padding + 68;
             foreach (var r in restores)

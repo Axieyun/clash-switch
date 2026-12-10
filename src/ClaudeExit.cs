@@ -18,7 +18,7 @@ namespace ClashSwitch
     ///
     /// 实测过一台机器：
     ///   通用出口（IPv4）  203.0.113.45        → 日本东京
-    ///   Claude 出口（IPv6）2406:da14:6d9:7d00:… → 韩国仁川（网页这么判）
+    ///   Claude 出口（IPv6）2001:db8:a1b2:c3d4:… → 韩国仁川（网页这么判）
     ///
     /// 所以「软件说时区语言对、网页说不对」不是 bug，是两边看的不是同一条线路。
     ///
@@ -28,7 +28,7 @@ namespace ClashSwitch
     /// claude.ai 和 api.anthropic.com 都在 Cloudflare 后面，所以：
     ///
     ///   GET https://claude.ai/cdn-cgi/trace
-    ///   → ip=2406:da14:…   loc=JP   colo=NRT   warp=off
+    ///   → ip=2001:db8:…   loc=JP   colo=NRT   warp=off
     ///
     /// 这个 ip 就是 Claude 真正看到的出口，loc 是 Cloudflare 判断的国家。
     ///

@@ -1,4 +1,4 @@
-﻿# Clash Switch
+# Clash Switch
 
 **After you connect, align your local environment to where the exit is — and check every place that leaks your real identity.**
 
@@ -43,7 +43,7 @@ Your proxy works, but five things still give you away:
 - **Local direct mode** — TUN off + domestic DNS + Beijing timezone + Chinese browser
 - **WebRTC protection** — five tiers, defaults to `disable_non_proxied_udp` (measured effective)
 - **Continuous monitoring** — checks key state every 30s–15min, reports only, never modifies
-- **Single-item restore** — six independent buttons to roll back one thing at a time
+- **Single-item restore** — four independent buttons to roll back one thing at a time
 - **Consistency check** — distinguishes "TUN healthy" from "config says on but adapter missing"
 
 **Exit-IP profiling — two independent sources, cross-checked**

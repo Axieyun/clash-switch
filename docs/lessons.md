@@ -119,7 +119,7 @@ Label 内部用 GDI 度量时把字形左侧 bearing 算成负数。
 ### 2.7 同一个 IP，不同 GeoIP 库判出不同国家
 
 ```
-同一个 IPv6 2406:da14:6d9:7d00:...
+同一个 IPv6 2001:db8:a1b2:c3d4:...
   ipwho.is      → Japan / Tokyo
   ip.net.coffee → South Korea / Incheon
 ```

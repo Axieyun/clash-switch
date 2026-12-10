@@ -64,7 +64,7 @@ namespace ClashSwitch
   同一台机器，同一个时刻：
 
     通用出口（IPv4）    203.0.113.45         → 日本东京
-    Claude 出口（IPv6） 2406:da14:6d9:7d00:…   → 韩国仁川（GeoIP 判定）
+    Claude 出口（IPv6） 2001:db8:a1b2:c3d4:…   → 韩国仁川（GeoIP 判定）
 
   两条线路的国家不一样，导致：
     · 系统时区按日本对齐，但 Claude 认为你在韩国
