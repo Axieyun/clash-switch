@@ -51,9 +51,33 @@ namespace ClashSwitch
     /// 分档（从好到坏）：
     ///   干净住宅 / 干净机房  <  机房  <  VPN/代理  <  住宅代理池  <  命中黑名单  <  Tor
     ///
-    /// 注意「住宅代理池」比「机房」更差 —— 这条反直觉，但实测过：
-    /// 韩国 某商用住宅代理 的 ISP 代理 IP 被 Gemini 直接判「地区不支持」，
-    /// 而同一台机器上干净的 AWS 东京机房 IP 反而能正常用。
+    /// ## 一个必须说清楚的事：这套排序**预测不了 Gemini 能不能登录**
+    ///
+    /// 实测（2026-12，14 条节点逐条跑）：
+    ///
+    ///   韩国「亚洲78」  203.0.113.x  KR Gunpo  干净住宅  → Gemini 报「地区不支持」
+    ///   日本「日本31-sk」198.51.100.x JP Tokyo  机房      → Gemini 正常登录
+    ///
+    /// 也就是说「干净住宅」这条线在 Gemini 上比「机房」更差 —— 和上面那套
+    /// 分档正好相反。原因不是 IP 脏，而是：
+    ///
+    ///   **韩国和日本都在 Google 官方的 Gemini 支持列表里**
+    ///   （support.google.com/gemini/answer/13575153），
+    ///   所以这不是「国家不支持」，而是**账号级地区判定**：
+    ///   Gemini 会拿 IP 的归属国家去比对 Google 账号登记的地区，
+    ///   不一致就可能直接甩「地区不支持」。账号一直在日本用，钉在日本，
+    ///   挂韩国 IP 就冲突；换回日本 IP 立刻正常。
+    ///
+    /// 这条推断是**从现象反推的**，没有拿到 Google 的内部规则：
+    ///   · 已验证：两国都在支持列表；14 条线 Google 搜索全部正常
+    ///     （所以不是「IP 被当代理」那个解释，那个假设已被数据推翻）
+    ///   · 无法验证：账号实际登记地区（要登录才看得到）
+    ///   · 无法探测：未登录请求 gemini.google.com 只有营销页，任何地区都 200，
+    ///     试过 12 条线全部「可访问」，等于没信息量，所以没有这样的探测器
+    ///
+    /// 实践结论（本程序给用户的话）：
+    ///   **固定用和你 Google 账号同国家的节点。** 别迷信「住宅 IP 更干净」——
+    ///   对 Gemini 来说国家一致比 IP 干净重要得多。
     /// </summary>
     internal static class NodeScan
     {
@@ -85,6 +109,33 @@ namespace ClashSwitch
             public Scamalytics.Profile Sa;
             public Scamalytics.Cross Cross;
 
+            /// <summary>
+            /// Google **搜索**信任度：0 没测 / 1 通 / 2 被当代理拦了。
+            ///
+            /// 只管搜索和 reCAPTCHA，**不要**拿它推断 Gemini ——
+            /// 实测 14 条线路搜索全通，包括登 Gemini 会报错的那条。
+            /// 原因见 Mihomo.ProbeResult.Google 的注释。
+            /// </summary>
+            public int Google;
+            public string GoogleNote = "";
+
+            /// <summary>
+            /// 同一个 /24 里有 IP 被判成代理 —— 这条自己也基本跑不掉。
+            ///
+            /// 实测过的坑：同一批 203.0.113.x 里，
+            ///   · .172 被 Scamalytics 判「住宅代理池」
+            ///   · .214 被判「干净住宅」
+            /// 但 .214 登 Gemini 一样报「地区不支持」，和 .172 表现一致。
+            ///
+            /// 原因很简单：住宅代理服务商是按 /24（甚至 /16）整段租出去的，
+            /// 同一段就是同一家、同一批机器。Scamalytics 的标记是按单个 IP
+            /// 的滥用历史算的，新上线还没被举报的那个就「干净」——
+            /// 那只是「还没被记录」，不是「没问题」。
+            ///
+            /// 所以按段聚合一下，比信单个 IP 的评分可靠得多。
+            /// </summary>
+            public bool SameSubnetProxy;
+
             /// <summary>0 低 / 1 中 / 2 高 / 3 极高 / -1 未知</summary>
             public int Level = -1;
             /// <summary>越小越好，用来排序</summary>
@@ -115,6 +166,7 @@ namespace ClashSwitch
                     else if (Local.IsResidential) parts.Add("住宅");
                     else parts.Add("未知");
                 }
+                if (SameSubnetProxy) parts.Add("同段有代理池");
                 return string.Join("·", parts.ToArray());
             }
 
@@ -374,6 +426,14 @@ namespace ClashSwitch
                 return row;
             }
             row.Ip = ip;
+
+            // API 模式下流量已经过 Clash 了，直接走系统默认路由探 Google
+            try
+            {
+                string note;
+                row.Google = Mihomo.ProbeGoogle(0, out note);
+                row.GoogleNote = note;            }
+            catch { }
 
             // 两个源并发查画像，和「出口 IP 画像」按钮同一套逻辑
             IpRisk.Profile local = null;
@@ -635,7 +695,7 @@ namespace ClashSwitch
                         continue;
                     }
 
-                    var probe = Mihomo.Probe(kernel, n.RawYaml, 12000);
+                    var probe = Mihomo.Probe(kernel, n.RawYaml, 12000, true);
                     var row = new Row { Node = n.Name };
 
                     if (!probe.Ok)
@@ -650,7 +710,8 @@ namespace ClashSwitch
                     row.Country = probe.Country;
                     row.CountryCode = probe.CountryCode;
                     row.City = probe.City;
-
+                    row.Google = probe.Google;
+                    row.GoogleNote = probe.GoogleNote;
                     var prof = Probe(probe.Ip, n.Name);
                     row.Local = prof.Local;
                     row.Sa = prof.Sa;
@@ -659,7 +720,8 @@ namespace ClashSwitch
 
                     r.Rows.Add(row);
                     log("  [" + idx + "/" + nodes.Count + "] " + PadV(Short(n.Name, 24), 26) +
-                        PadV(probe.Ip, 17) + PadV(row.LocText(), 11) + row.AttrText() +
+                        PadV(probe.Ip, 17) + PadV(row.LocText(), 11) + PadV(row.AttrText(), 20) +
+                        GoogleText(row) +
                         "  " + (probe.ElapsedMs / 1000.0).ToString("0.0") + "s");
                 }
 
@@ -682,6 +744,19 @@ namespace ClashSwitch
             }
         }
 
+        /// <summary>
+        /// Google 那一列的短标签。
+        ///
+        /// 用符号而不是文字，是为了让表格在日志区那点宽度里还能对齐 ——
+        /// 「被拦」两个字会把后面所有列都挤歪。
+        /// </summary>
+        static string GoogleText(Row row)
+        {
+            if (row.Google == 1) return "G:通 ";
+            if (row.Google == 2) return "G:拦 ";
+            return "G:?  ";
+        }
+
         /// <summary>按视觉宽度补空格（中文算 2 格）</summary>
         static string PadV(string s, int width)
         {
@@ -702,8 +777,66 @@ namespace ClashSwitch
         // 评分：出口质量压倒延迟
         // =================================================================
 
+        /// <summary>
+        /// 按 /24 聚合：同一段里只要有一条被判成代理/黑名单，
+        /// 同段的其它 IP 也标上 SameSubnetProxy。
+        ///
+        /// 只看 IPv4 的前三段。IPv6 不做（住宅代理服务商在 IPv6 上
+        /// 通常按 /64 分配，而机场给的多半是不同 /64，聚合意义不大）。
+        /// </summary>
+        static void MarkSameSubnetProxy(Result r)
+        {
+            // 先收集「哪些 /24 已经被确认是代理」
+            var bad = new HashSet<string>();
+            foreach (var row in r.Rows)
+            {
+                if (!row.Ok) continue;
+                if (!LooksLikeProxy(row)) continue;
+                var key = Subnet24(row.Ip);
+                if (key != null) bad.Add(key);
+            }
+            if (bad.Count == 0) return;
+
+            foreach (var row in r.Rows)
+            {
+                if (!row.Ok) continue;
+                if (LooksLikeProxy(row)) continue;      // 它自己已经是了，不用再标
+                var key = Subnet24(row.Ip);
+                if (key != null && bad.Contains(key)) row.SameSubnetProxy = true;
+            }
+        }
+
+        /// <summary>这条自己有没有被判成代理 / 黑名单 / Tor</summary>
+        static bool LooksLikeProxy(Row row)
+        {
+            var sa = row.Sa;
+            if (sa != null && sa.Ok)
+                return sa.IsTor || sa.IsBlacklisted || sa.IsAnyProxy || sa.IsResidentialProxy;
+
+            var l = row.Local;
+            if (l != null)
+                return l.IsTor || l.IsVpn || l.IsProxy;
+
+            return false;
+        }
+
+        /// <summary>IPv4 取前三段；非 IPv4 返回 null</summary>
+        static string Subnet24(string ip)
+        {
+            if (string.IsNullOrEmpty(ip)) return null;
+            var p = ip.Split('.');
+            if (p.Length != 4) return null;
+            return p[0] + "." + p[1] + "." + p[2];
+        }
+
         static void BuildRanking(Result r)
         {
+            // ---- 先做同 /24 传染标记 ----
+            //
+            // 必须在算分之前做：这个标记要参与评分。
+            // 放在这里而不是每行的查询里，是因为要横向看整批结果才判得出来。
+            MarkSameSubnetProxy(r);
+
             foreach (var row in r.Rows)
             {
                 if (!row.Ok) { row.Rank = int.MaxValue; continue; }
@@ -731,6 +864,23 @@ namespace ClashSwitch
                     else if (local.IsDatacenter) score += 150;
                 }
                 else score += 300;                                     // 什么都没查到，别推荐它
+
+                // ---- 同 /24 代理传染 ----
+                //
+                // 罚 450：比「自己被判住宅代理池」(600) 轻一点 ——
+                // 它确实可能真是个干净的家宽邻居；但比什么都没查到(300)重，
+                // 因为经验上同一段整租的代理，邻居干净的概率很低。
+                if (row.SameSubnetProxy) score += 450;
+
+                // ---- Google 搜索可用性 ----
+                //
+                // 被 /sorry 拦、被限流 429 的线路，搜索和登录流程都会卡，
+                // 是实打实的可用性问题，罚 800 分（低于 Tor/黑名单，
+                // 高于其它所有档）。
+                //
+                // 注意这**不是** Gemini 的判据 —— 实测过 14 条线搜索全通，
+                // 包括登 Gemini 报错的那条。Gemini 看的是账号地区，见类注释。
+                if (row.Google == 2) score += 800;
 
                 // ---- 延迟（次要，最多加 300 分）----
                 //
@@ -767,6 +917,8 @@ namespace ClashSwitch
             sb.Append("，").Append(b.AttrText());
             if (b.Sa != null && b.Sa.Ok && b.Sa.Score >= 0)
                 sb.Append("，欺诈分 ").Append(b.Sa.Score);
+            if (b.Google == 1) sb.Append("，Google 通");
+            else if (b.Google == 2) sb.Append("，Google 拦");
             if (b.DelayMs > 0) sb.Append("，延迟 ").Append(b.DelayMs).Append("ms");
             sb.Append("）");
 
@@ -774,8 +926,48 @@ namespace ClashSwitch
 
             // 为什么是它
             if (b.Level == 0) why.Add("出口干净，AI 服务通过率最高");
-            else if (b.Level == 1) why.Add("机房 IP，Gemini 一般没问题、Claude 风控略严");
+            else if (b.Level == 1) why.Add("机房 IP，Claude 风控略严，但 Gemini 一般没问题");
             else why.Add("出口有风险标记，只比其它更差的选项强");
+
+            // Gemini 的坑单独提醒一次。
+            //
+            // 这是用户实际踩过的：按「干净住宅最优」选了韩国节点，
+            // 结果 Gemini 报「地区不支持」；换日本机房节点反而正常。
+            // 排序给不出这个信息（它测不了账号地区），所以直接用文字说清楚。
+            if (r.Ranked.Count > 1)
+            {
+                var countries = r.Ranked.Select(x => x.CountryCode)
+                                        .Where(c => !string.IsNullOrEmpty(c))
+                                        .Distinct().ToList();
+                if (countries.Count > 1)
+                    why.Add("登 Gemini 用「和 Google 账号同国家」的节点；这里跨了 " +
+                            countries.Count + " 个国家，换错国家会报「地区不支持」，跟 IP 干不干净无关");
+            }
+
+            // 同 /24 代理传染：这条自己看着干净，但隔壁是代理池
+            if (b.SameSubnetProxy)
+            {
+                var badMate = r.Ranked.FirstOrDefault(x => LooksLikeProxy(x) &&
+                    Subnet24(x.Ip) != null && Subnet24(x.Ip) == Subnet24(b.Ip));
+                if (badMate != null)
+                    why.Add("★ 注意：它和「" + badMate.Node + "」是同一个 /24 网段，" +
+                            "那段是整租出去的住宅代理池 —— 单看它自己评分干净，" +
+                            "但登 Gemini / Claude 很可能一样被拒");
+            }
+
+            // Google 搜索被拦的线路要单独提出来 —— 搜索、登录、验证码都会受影响
+            var gBlocked = r.Ranked.Where(x => x.Google == 2).ToList();
+            if (b.Google == 2)
+            {
+                var gOk = r.Ranked.FirstOrDefault(x => x.Google == 1);
+                why.Add("★ 但 Google 把这条线判成代理了 —— 搜索和登录流程会被刁难");
+                if (gOk != null)
+                    why.Add("要正常用 Google，换「" + gOk.Node + "」（Google 实测能通）");
+            }
+            else if (gBlocked.Count > 0)
+            {
+                why.Add("Google 实测能通过（有 " + gBlocked.Count + " 条线被 Google 拦，别用那些）");
+            }
             // 有没有更好的选择被错过了
             var cleanRes = r.Ranked.FirstOrDefault(x => x.Level == 0 &&
                 x.Sa != null && x.Sa.Ok && !x.Sa.IsDatacenter && !x.Sa.IsAnyProxy && !x.Sa.IsResidentialProxy);
@@ -833,8 +1025,8 @@ namespace ClashSwitch
             sb.AppendLine();
 
             // 表头
-            sb.AppendLine("  #  节点                    出口 IP          地区       延迟    出口属性");
-            sb.AppendLine("  " + new string('-', 92));
+            sb.AppendLine("  #  节点                    出口 IP          地区       延迟    Google  出口属性");
+            sb.AppendLine("  " + new string('-', 100));
 
             int i = 0;
             foreach (var row in r.Ranked)
@@ -842,7 +1034,8 @@ namespace ClashSwitch
                 i++;
                 sb.AppendLine("  " + Pad(i.ToString(), 3) + Pad(Short(row.Node, 22), 24) +
                               Pad(row.Ip, 17) + Pad(row.LocText(), 11) +
-                              Pad(row.DelayMs > 0 ? row.DelayMs + "ms" : "—", 8) +
+                              Pad(row.DelayMs > 0 ? row.DelayMs + "ms" : "—", 7) +
+                              Pad(row.Google == 1 ? "通" : row.Google == 2 ? "★拦" : "?", 9) +
                               row.AttrText());
             }
 

@@ -296,7 +296,7 @@ namespace ClashSwitch
             return Path.Combine(dir, "settings.ini");
         }
 
-        public const string Version = "4.8.0";
+        public const string Version = "4.9.0";
 
         // 查 GitHub 最新 release。失败静默 —— 网络不通不该打扰用户。
         public static async Task<string> GetLatestVersionAsync()
@@ -2818,7 +2818,11 @@ namespace ClashSwitch
                         return;
                     }
 
-                    var scan = NodeScan.Run(m => Console.WriteLine("  " + m));
+                    // 默认走「读 config.yaml + 自起独立内核」这条路 ——
+                    // 它不需要 Clash 开外部控制器，也不需要任何权限，
+                    // 是 GUI 里「节点体检」按钮实际用的路径。
+                    // 想走 REST API 那条老路用 --node-scan-api。
+                    var scan = NodeScan.RunFromConfig(m => Console.WriteLine("  " + m));
                     var dump = NodeScan.Format(scan);
                     Console.WriteLine();
                     Console.WriteLine(dump);

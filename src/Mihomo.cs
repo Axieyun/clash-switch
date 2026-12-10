@@ -138,13 +138,44 @@ namespace ClashSwitch
             public int ElapsedMs;
             /// <summary>重试过（第一次失败）</summary>
             public bool Retried;
+
+            /// <summary>
+            /// Google **搜索**对这条线路的信任度。
+            ///
+            ///   0 = 没测 / 测不了
+            ///   1 = 正常（能拿到搜索结果）
+            ///   2 = 被当成代理拦了（/sorry 页、429、验证码）
+            ///
+            /// ## 它**不能**用来判断 Gemini 能不能用
+            ///
+            /// 这里踩过一次，记下来免得后人再踩：
+            ///
+            /// 起初以为「Gemini 报地区不支持」是 Google 把 IP 判成了代理。
+            /// 于是加了这项探测，跑了 14 条节点的真实体检 ——
+            /// **全部通过，包括那条登录 Gemini 会报错的韩国住宅节点**。
+            /// 假设直接被打脸。
+            ///
+            /// 后来才想清楚：搜索只要 IP 不在 /sorry 名单就放行；
+            /// 而 Gemini 的地区判定是**账号级**的，发生在**登录之后**。
+            /// 未登录去请求 gemini.google.com 拿到的是营销落地页，
+            /// 任何地区都返回 200 —— 无 cookie 探测根本拿不到判定结果
+            /// （试过，12 条线全部「可访问」，等于没有信息量，所以删了）。
+            ///
+            /// 所以这项的定位收窄为：**判断 Google 搜索 / reCAPTCHA 会不会刁难你**。
+            /// Gemini 的问题看 <see cref="NodeScan"/> 类注释里那段说明。
+            /// </summary>
+            public int Google;
+
+            /// <summary>Google 那一步的简短说明（给界面显示）</summary>
+            public string GoogleNote = "";
         }
 
         /// <summary>
         /// 用这条节点发一次请求，拿到它的真实出口 IP。
         /// </summary>
         /// <param name="proxyYaml">节点在 config.yaml 里的原始 YAML 片段（几点缩进都行，会重新缩进）</param>
-        public static ProbeResult Probe(string kernel, string proxyYaml, int timeoutMs)
+        /// <param name="checkGoogle">同时探一下 Google 会不会把这条线路当代理拦</param>
+        public static ProbeResult Probe(string kernel, string proxyYaml, int timeoutMs, bool checkGoogle = false)
         {
             // 最多试两次。两种失败都要重试，但理由不同：
             //
@@ -156,7 +187,7 @@ namespace ClashSwitch
             ProbeResult last = null;
             for (int i = 0; i < 2; i++)
             {
-                last = ProbeOnce(kernel, proxyYaml, timeoutMs);
+                last = ProbeOnce(kernel, proxyYaml, timeoutMs, checkGoogle);
                 if (last.Ok) return last;
                 Thread.Sleep(600);
             }
@@ -165,7 +196,7 @@ namespace ClashSwitch
             return last;
         }
 
-        static ProbeResult ProbeOnce(string kernel, string proxyYaml, int timeoutMs)
+        static ProbeResult ProbeOnce(string kernel, string proxyYaml, int timeoutMs, bool checkGoogle)
         {
             var res = new ProbeResult();
             var sw = Stopwatch.StartNew();
@@ -228,6 +259,10 @@ namespace ClashSwitch
                             res.CountryCode = (Util.JsonField(json, "countryCode") ?? "").ToUpperInvariant();
                             res.City = Util.JsonField(json, "city") ?? "";
                             res.Isp = Util.JsonField(json, "isp") ?? "";
+
+                            // 内核还活着，顺手把 Google 探一下 —— 再起一次内核要 3 秒，不划算
+                            if (checkGoogle) CheckGoogle(port, res);
+
                             return res;
                         }
                     }
@@ -380,6 +415,121 @@ namespace ClashSwitch
         {
             var m = Regex.Match(proxyYaml ?? "", @"dialer-proxy\s*:\s*""?([^""\r\n]*)""?");
             return m.Success ? m.Groups[1].Value.Trim() : null;
+        }
+
+        // =================================================================
+        // Google 搜索的信任度探测
+        //
+        // ## 为什么有这一项（以及它**不**负责什么）
+        //
+        // 用户实测：韩国「亚洲78」（干净住宅，KR Gunpo）全局 TUN 下登录 Gemini 报
+        // 「地区不支持」；换成日本「日本31-sk」（机房，JP Tokyo）却能正常登录。
+        //
+        // 一开始的判断是「Google 把韩国那条 IP 判成代理了」。为了验证，
+        // 加了这项探测，跑 14 条节点的真实体检 ——
+        // **全部通过，韩国那条也通过**。所以那个判断是错的，已作废。
+        //
+        // 结论修正（见 NodeScan 类注释）：Gemini 的地区判定是账号级的，
+        // 和 IP 是不是代理没有直接关系。这项探测只回答一个更窄的问题：
+        // 「这条线路用 Google 搜索 / 过 reCAPTCHA 会不会被刁难」。
+        //
+        // 它仍然有价值 —— 被 /sorry 拦的线路，搜索结果和登录流程都会卡，
+        // 那是实打实的可用性问题，只是别拿它推断 Gemini。
+        //
+        // ## 怎么判
+        //
+        // 走这条线路请求一次 Google 搜索，看有没有被拦：
+        //   · HTTP 429                        → 被限流/拦
+        //   · 落到 google.com/sorry/...       → 「检测到异常流量」，被拦
+        //   · 页面含 unusual traffic / captcha → 被拦
+        //   · 正常 200                        → 通
+        // =================================================================
+        static void CheckGoogle(int port, ProbeResult res)
+        {
+            string note;
+            res.Google = ProbeGoogle(port, out note);
+            res.GoogleNote = note;
+        }
+
+        /// <summary>
+        /// 探一次 Google，判断这条线路有没有被判成代理。
+        ///
+        /// <paramref name="proxyPort"/> &gt; 0 时走指定的本地 HTTP 代理
+        /// （独立内核模式）；&lt;= 0 时走系统默认路由
+        /// （Clash API 模式，流量本来就已经过 Clash 了）。
+        /// </summary>
+        public static int ProbeGoogle(int proxyPort, out string note)
+        {
+            note = "";
+            var curl = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.System), "curl.exe");
+            var tmp = Path.Combine(Path.GetTempPath(),
+                "cs-g-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".txt");
+
+            try
+            {
+                var proxyArg = proxyPort > 0
+                    ? "--proxy \"http://127.0.0.1:" + proxyPort + "\" "
+                    : "";
+
+                // -L 跟跳转：被拦时 Google 会 302 到 /sorry/index，
+                // 跟过去才能看到真正的那张「异常流量」页。
+                // -A 用普通 Chrome UA：默认 curl UA 会被 Google 直接拒，
+                // 那样测出来的是「UA 被拦」，不是「IP 被拦」。
+                var args = "-s -L -m 12 " + proxyArg +
+                           "-A \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                           "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\" " +
+                           "-o \"" + tmp + "\" -w \"%{http_code}\" " +
+                           "\"https://www.google.com/search?q=test\"";
+
+                var outp = Util.Run(curl, args, 18000);
+                var code = (outp ?? "").Trim();
+                var body = "";
+                try { if (File.Exists(tmp)) body = File.ReadAllText(tmp); } catch { }
+
+                if (string.IsNullOrEmpty(code) || code == "000")
+                {
+                    note = "Google 没响应";
+                    return 0;
+                }
+                if (code == "429")
+                {
+                    note = "Google 限流（429）";
+                    return 2;
+                }
+                if (body.IndexOf("/sorry/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    body.IndexOf("unusual traffic", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    body.IndexOf("detected unusual", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    note = "Google 判定异常流量";
+                    return 2;
+                }
+                if (body.IndexOf("captcha", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    body.IndexOf("<form", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    note = "Google 要验证码";
+                    return 2;
+                }
+                if (code == "200")
+                {
+                    note = "正常";
+                    return 1;
+                }
+
+                // 403 / 503 / 其它收尾：算「不确定」，不当成被拦，
+                // 免得把好节点误杀
+                note = "HTTP " + code;
+                return 0;
+            }
+            catch
+            {
+                note = "探测失败";
+                return 0;
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
         }
 
         static string CurlThroughProxy(int port, int timeoutMs)
