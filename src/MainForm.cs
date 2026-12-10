@@ -368,12 +368,42 @@ namespace ClashSwitch
                     return;
                 }
 
+                // ---- 写日志 ----
+                //
+                // 这里有两个坑，都跟 RichTextBox 越长越慢有关：
+                //
+                // 1. **不设上限**：节点体检一轮刷几十行、巡查每 30 秒刷几行，
+                //    跑一天就是几千行。AppendText 和 ScrollToCaret 都随行数
+                //    线性变慢，最后每写一行都要几十毫秒 —— 用户感受就是「卡」。
+                //
+                // 2. **每行都 ScrollToCaret**：用户正往上翻看历史时，
+                //    每来一行日志就把视图拽回底部 —— 既卡又没法看。
+                //
+                // 现在：超过 1200 行砍掉前 1/3；只有「本来就在底部」时才自动滚动。
+                if (_log.Lines.Length > 1200)
+                {
+                    var keep = _log.Text;
+                    var cut = keep.IndexOf('\n', Math.Max(0, keep.Length / 3));
+                    if (cut > 0)
+                    {
+                        _log.Select(0, cut + 1);
+                        _log.SelectedText = "";
+                    }
+                }
+
+                // 判断用户是不是停在底部（留 200 字符容差，差一点也算在底部）
+                bool atBottom = _log.TextLength - (_log.SelectionStart + _log.SelectionLength) < 200;
+
                 _log.SelectionStart = _log.TextLength;
                 _log.SelectionLength = 0;
                 _log.SelectionColor = color ?? Skin.Cur.TextSecondary;
                 _log.AppendText(msg + Environment.NewLine);
-                _log.SelectionStart = _log.TextLength;
-                _log.ScrollToCaret();
+
+                if (atBottom)
+                {
+                    _log.SelectionStart = _log.TextLength;
+                    _log.ScrollToCaret();
+                }
             }
             catch { }
         }
@@ -435,23 +465,42 @@ namespace ClashSwitch
         // =====================================================================
         void RefreshStatus()
         {
-            RefreshStatus(true);
+            var ignored = RefreshStatusAsync(true);
         }
 
+        /// <summary>同一时刻只允许一次状态读取，心跳和手动点击不会叠加</summary>
+        bool _statusReading;
+
         /// <summary>
-        /// 刷新「当前状态」面板。
+        /// 刷新「当前状态」面板（**读盘/枚举网卡放到后台线程**）。
         ///
-        /// 拆成两段是为了心跳：
-        ///   · 本地配置（Clash 的 json/yaml + 网卡）—— 纯本地读，几毫秒，
-        ///     心跳每次都刷，用户在 Clash Plus 里改了配置这边立刻能看到
-        ///   · 出口 IP —— 走网络（一次 1~2 秒），不能每 4 秒来一发，
-        ///     由 HeartbeatAsync 降到约 12 秒一次
+        /// ## 为什么要异步（v4.9.3 改的）
+        ///
+        /// 用户反馈「好卡，没点完一个功能就卡好久」。实测 UI 线程卡顿：
+        /// 空闲状态每 10 秒左右卡 200~235ms 一次，正好是心跳的节奏。
+        ///
+        /// 原因：`Core.GetStatus()` 会读 Clash 的 json/yaml **并枚举所有网卡**
+        /// （NetworkInterface.GetAllNetworkInterfaces）。这个调用在这里
+        /// 200ms 上下，网卡多或者设备状态在变的时候更久。
+        ///
+        /// 而它原来是在 **UI 线程**上同步跑的，还被调了两次：
+        ///   · 心跳每 4 秒一次（RefreshStatus）
+        ///   · 每 12 秒的出口查询之后 RunDiagnosis 里又来一次
+        ///
+        /// 于是用户持续感受到「每隔几秒卡一下」—— 单独看每次都不长，
+        /// 但叠在一起就是「好卡」。
+        ///
+        /// 现在：读状态扔到线程池，拿到结果再回 UI 线程刷控件。
+        /// 刷控件只是几十个属性赋值，微秒级。
         /// </summary>
-        void RefreshStatus(bool withExit)
+        async Task RefreshStatusAsync(bool withExit)
         {
+            if (_statusReading) return;      // 上一轮还没回来，跳过这一拍
+            _statusReading = true;
             try
             {
-                var s = Core.GetStatus();
+                var s = await Task.Run(() => Core.GetStatus());
+                if (IsDisposed || Disposing || s == null) return;
 
                 _vExe.Text = ShortenPath(s.ClashExe, 70);
                 _vDir.Text = ShortenPath(s.ConfigDir, 70);
@@ -506,6 +555,10 @@ namespace ClashSwitch
             catch (Exception ex)
             {
                 LogErr("刷新状态失败: " + ex.Message);
+            }
+            finally
+            {
+                _statusReading = false;
             }
         }
 
@@ -564,8 +617,8 @@ namespace ClashSwitch
             _beatBusy = true;
             try
             {
-                // 本地配置：每拍都刷
-                RefreshStatus(false);
+                // 本地配置：每拍都刷（读盘和枚举网卡在线程池里，不卡界面）
+                await RefreshStatusAsync(false);
 
                 // 出口 IP：降频到约 12 秒
                 _beatCount++;
@@ -709,10 +762,31 @@ namespace ClashSwitch
         // =====================================================================
         void RunDiagnosis(bool verbose = false)
         {
+            var ignored = RunDiagnosisAsync(verbose);
+        }
+
+        /// <summary>
+        /// 诊断（**读状态放到后台线程**）。
+        ///
+        /// 原来这里同步调 Core.GetStatus()，而它被心跳每 12 秒触发一次 ——
+        /// 每次 200ms 上下，UI 线程被占住，用户感受就是「一直卡」。
+        ///
+        /// 现在：GetStatus + Diagnose 都扔线程池，只有最后的写日志回 UI 线程。
+        /// </summary>
+        async Task RunDiagnosisAsync(bool verbose)
+        {
             try
             {
-                var s = Core.GetStatus();
-                var alerts = Core.Diagnose(s, _exit);
+                var exitSnap = _exit;      // 先取快照，别在后台线程里读字段
+                var r = await Task.Run(() =>
+                {
+                    var st = Core.GetStatus();
+                    var al = Core.Diagnose(st, exitSnap);
+                    return al;
+                });
+                if (IsDisposed || Disposing || r == null) return;
+
+                var alerts = r;
                 var key = string.Join("|", alerts.ToArray());
                 if (!verbose && key == _diagKey) return;
                 _diagKey = key;
@@ -803,7 +877,7 @@ namespace ClashSwitch
         // =====================================================================
         // WebRTC
         // =====================================================================
-        void ApplyWebRtc()
+        async void ApplyWebRtc()
         {
             var idx = _cmbWebRtc.SelectedIndex;
             if (idx < 0 || idx >= Core.WebRtcModeOrder.Length) return;
@@ -823,10 +897,12 @@ namespace ClashSwitch
                 return;
             }
 
-            if (Core.ApplyWebRtcPolicy(mode, m => Log(m)))
-                LogOk("WebRTC 策略已更新（浏览器需完全退出再打开）");
-            else
-                LogErr("WebRTC 策略未完全生效");
+            // 写 HKLM 也要放后台，别占 UI 线程
+            var ok = await Task.Run(() => Core.ApplyWebRtcPolicy(mode, m => Log(m)));
+            if (IsDisposed || Disposing) return;
+
+            if (ok) LogOk("WebRTC 策略已更新（浏览器需完全退出再打开）");
+            else LogErr("WebRTC 策略未完全生效");
         }
 
         // =====================================================================
@@ -1009,7 +1085,11 @@ namespace ClashSwitch
             _btnIpRisk.Enabled = false;
             try
             {
-                var ip = _exit != null && _exit.Ok ? _exit.Ip : Core.QueryIpOnly();
+                // QueryIpOnly 是网络调用（打 icanhazip / ipinfo 等），
+                // 不能放在 UI 线程上 —— 拿不到时它会耗到预算上限，界面就冻住
+                var ip = _exit != null && _exit.Ok
+                    ? _exit.Ip
+                    : await Task.Run(() => Core.QueryIpOnly());
                 if (string.IsNullOrEmpty(ip))
                 {
                     LogErr("取不到出口 IP");
@@ -1558,7 +1638,7 @@ namespace ClashSwitch
         // =====================================================================
         // 单项还原
         // =====================================================================
-        void DoRestore(Core.RestoreTarget target)
+        async void DoRestore(Core.RestoreTarget target)
         {
             var name = Core.RestoreTargetName(target);
             var needAdmin = target == Core.RestoreTarget.Timezone || target == Core.RestoreTarget.WebRtc;
@@ -1573,10 +1653,20 @@ namespace ClashSwitch
             Log("", Skin.Cur.TextMuted);
             try
             {
-                if (Core.RestoreSingle(target, m => Log(m)))
-                    LogOk("完成");
-                else
-                    LogErr("未完成（可能缺权限，详见上方）");
+                // 必须放后台线程。
+                //
+                // 「语言→系统」背后是 ClearBrowserLanguage()，它会先优雅关闭浏览器：
+                //   CloseMainWindow → 等 3 秒 → 还在的才 Kill → 再等
+                // 这一串在 UI 线程上跑，就是**界面直接冻 3~5 秒**。
+                // 用户感受就是「点完一个功能卡好久」。
+                //
+                // 「时区→北京」要写注册表、「DNS→国内」要改 Clash 配置并可能重启内核，
+                // 同样不能占着 UI 线程。
+                var ok = await Task.Run(() => Core.RestoreSingle(target, m => Log(m)));
+                if (IsDisposed || Disposing) return;
+
+                if (ok) LogOk("完成");
+                else LogErr("未完成（可能缺权限，详见上方）");
             }
             catch (Exception ex)
             {

@@ -296,7 +296,7 @@ namespace ClashSwitch
             return Path.Combine(dir, "settings.ini");
         }
 
-        public const string Version = "4.9.2";
+        public const string Version = "4.9.3";
 
         /// <summary>
         /// 「我是一次提权重启交接过来的」标记。
