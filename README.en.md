@@ -28,6 +28,15 @@ Your proxy works, but five things still give you away:
 
 ## Features
 
+> **About the IP addresses in this document**
+>
+> Every node IP, exit IP and resolver IP below is a **placeholder**, rewritten to
+> the RFC 5737 documentation ranges (`192.0.2.x` / `198.51.100.x` / `203.0.113.x`).
+> Real node addresses are credential-grade secrets and are not published.
+>
+> Only public DNS (`1.1.1.1` / `8.8.8.8` / `223.5.5.5` …) is left as-is — that is
+> product configuration, not anyone's privacy.
+
 **Core**
 
 - **Global TUN mode** — zero-domestic DNS + TUN/gvisor + timezone/language alignment, one click
