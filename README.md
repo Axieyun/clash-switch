@@ -1147,6 +1147,38 @@ UTF-8 中文会乱码甚至语法错误，窗口直接闪退。
 
 编译器用的是 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`。
 
+### 改完必须先跑回归
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\regress.ps1
+powershell ... -File tools\regress.ps1 -Fast     # 时间紧时的加速版
+powershell ... -File tools\regress.ps1 -SkipUi   # 跳过 40 秒卡顿测量
+```
+
+**`exit=0` 才能提交。** 七组检查，每一项对应一次真实事故：
+
+| # | 检查 | 防的是什么 |
+|---|---|---|
+| 1 | 版本号三处一致 + exe 自报 | 升版本脚本静默失败，exe 属性停在旧号 |
+| 2 | CLI 冒烟 `--version` / `--lang-status` / `--ip-risk` | 无控制台环境下 `Console.OutputEncoding` 抛异常直接崩进程 |
+| 3 | `RemoveJsonStr` 六分支 + 「绝不写空串」 | 浏览器语言改不回来 |
+| 4 | 单实例 / 提权交接 / 强制接管 | 点了「以管理员身份重启」，两个进程都没了 |
+| 5 | 圆角区域 == 客户区、无控件溢出 | 窗口拖拽缩放出问题 |
+| 6 | 40 秒内无 >300ms 的 UI 未响应 | 心跳把重活放在 UI 线程上，界面卡 |
+| 7 | 脱敏扫描 12 个模式 | 真实 IP / 账号信息进公开仓库 |
+
+判据一律是**失败条件**，不是「能不能跑」。
+为什么这么定，见 [docs/lessons.md](docs/lessons.md) 第十章。
+
+### 升版本号用脚本，别手改
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\bump.ps1 4.9.4
+```
+
+源码常量 + `build.ps1` 两处必须同步，脚本会读回来校验 ——
+手改漏一处，exe 的文件版本属性就会和程序自报的版本对不上。
+
 ---
 
 ## 备份与回滚
