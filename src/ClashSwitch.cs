@@ -319,7 +319,7 @@ namespace ClashSwitch
             return SettingsPath();
         }
 
-        public const string Version = "4.9.5";
+        public const string Version = "4.9.6";
 
         /// <summary>
         /// 「我是一次提权重启交接过来的」标记。
