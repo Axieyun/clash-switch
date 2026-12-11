@@ -288,6 +288,23 @@ namespace ClashSwitch
         /// </summary>
         public static bool SkipRestart = true;
 
+        /// <summary>
+        /// settings.ini 的 schema 版本。
+        ///
+        /// **改任何字段的语义时，这个数要 +1**，并在 LoadSettings 里加迁移分支。
+        /// 只加新字段不用动它（读不到就走默认值）。
+        ///
+        ///   v0  没有版本号的老文件 —— 字段语义和 v1 相同
+        ///   v1  首次显式写版本号（本次）
+        /// </summary>
+        public const int SettingsSchemaVersion = 1;
+
+        /// <summary>
+        /// 设置文件版本不兼容时的说明。非空表示「本次用的是默认值，
+        /// 而且没有覆盖用户的文件」。界面启动时应该把它显示出来。
+        /// </summary>
+        public static string SettingsMigrateWarning = "";
+
         static string SettingsPath()
         {
             var dir = Path.Combine(
@@ -296,7 +313,13 @@ namespace ClashSwitch
             return Path.Combine(dir, "settings.ini");
         }
 
-        public const string Version = "4.9.4";
+        /// <summary>给 CLI 显示用（SettingsPath 是 private 的）</summary>
+        internal static string SettingsPathForCli()
+        {
+            return SettingsPath();
+        }
+
+        public const string Version = "4.9.5";
 
         /// <summary>
         /// 「我是一次提权重启交接过来的」标记。
@@ -382,7 +405,51 @@ namespace ClashSwitch
             {
                 var p = SettingsPath();
                 if (!File.Exists(p)) return;
-                foreach (var line in File.ReadAllLines(p, Encoding.UTF8))
+
+                // ---- 先读 schema 版本 ----
+                //
+                // ## 为什么需要版本号
+                //
+                // 这个文件原来没有版本号。**加字段**没事（读不到就走默认值），
+                // 但**改语义或删字段**的时候危险：旧值会被当成新语义读进去。
+                //
+                // 具体例子：`watch_interval` 现在存 0~3 的**索引**。
+                // 如果哪天改成存**秒数**，旧文件里的 `watch_interval=1`
+                // 就会被读成「1 秒」而不是「1 分钟」—— 用户被无声改成每秒巡查。
+                //
+                // 现在 schema_version=1 是首版。所以「没有版本号」= v0，
+                // 而 v0 和 v1 的字段语义完全相同 → 直接按当前逻辑读。
+                // 这个判断留着是为了**将来真改语义时有地方落钩子**。
+                int schemaVersion = 0;
+                var lines = File.ReadAllLines(p, Encoding.UTF8);
+                foreach (var line in lines)
+                {
+                    var i0 = line.IndexOf('=');
+                    if (i0 <= 0) continue;
+                    if (line.Substring(0, i0).Trim() == "schema_version")
+                    {
+                        int sv;
+                        if (int.TryParse(line.Substring(i0 + 1).Trim(), out sv)) schemaVersion = sv;
+                        break;
+                    }
+                }
+
+                // 来自更新版本的文件：不认识的字段语义可能已经变了，不能瞎读。
+                // 但也**绝不能覆盖用户的文件** —— 退回全默认值，只记一条警告。
+                if (schemaVersion > SettingsSchemaVersion)
+                {
+                    SettingsMigrateWarning =
+                        "设置文件来自更新版本（schema " + schemaVersion +
+                        "，本程序只支持到 " + SettingsSchemaVersion +
+                        "），已改用默认值，你的文件不会被改动";
+                    return;
+                }
+
+                // 将来 v2 的钩子长这样：
+                //   if (schemaVersion <= 1) { /* 把旧语义迁移到新语义 */ }
+                // 现在 v0 / v1 语义一致，不需要迁移。
+
+                foreach (var line in lines)
                 {
                     var i = line.IndexOf('=');
                     if (i <= 0) continue;
@@ -424,6 +491,8 @@ namespace ClashSwitch
                     Directory.CreateDirectory(dir);
 
                 var sb = new StringBuilder();
+                // 版本号放第一行 —— 人眼看配置文件时第一眼就知道是哪个 schema
+                sb.AppendLine("schema_version=" + SettingsSchemaVersion);
                 sb.AppendLine("hide_exit_ip=" + (HideExitIp ? "1" : "0"));
                 sb.AppendLine("webrtc_mode=" + (WebRtcModeToValue(WebRtcSetting) ?? ""));
                 sb.AppendLine("watch_enabled=" + (WatchEnabled ? "1" : "0"));
@@ -1831,6 +1900,19 @@ namespace ClashSwitch
             return string.IsNullOrEmpty(v) ? "(跟随系统)" : "\"" + v + "\"";
         }
 
+        /// <summary>
+        /// 按**视觉宽度**右补空格（中文算 2 格）。
+        /// 直接 string.PadRight 会把中文算 1 格，表格会错位。
+        /// </summary>
+        internal static string PadTo(string s, int width)
+        {
+            if (s == null) s = "";
+            int w = 0;
+            foreach (var ch in s) w += ch > 0x2E80 ? 2 : 1;
+            if (w >= width) return s;
+            return s + new string(' ', width - w);
+        }
+
         /// <summary>读文件，失败返回空串（CLI 校验用）</summary>
         internal static string SafeRead(string path)
         {
@@ -3111,6 +3193,128 @@ namespace ClashSwitch
                     Environment.ExitCode = tr.Ok ? 0 : 1;
                     return;
                 }
+                if (a == "--snapshot")
+                {
+                    TryAttachConsole();
+                    Core.Initialize();
+
+                    var sub = args.Length > 1 ? args[1].ToLowerInvariant() : "show";
+                    var path = Snapshot.DefaultPath();
+                    var withExit = false;
+                    for (int ai = 2; ai < args.Length; ai++)
+                    {
+                        if (args[ai] == "--exit") withExit = true;
+                        else if (!args[ai].StartsWith("-")) path = args[ai];
+                    }
+
+                    if (sub == "save")
+                    {
+                        Console.WriteLine();
+                        Console.WriteLine("  正在采集环境状态…（只读，不改任何配置）");
+                        var cap = Snapshot.Collect();
+                        if (Snapshot.Save(cap, path))
+                        {
+                            Console.WriteLine("  ✓ 已保存基线: " + path);
+                            Console.WriteLine("    字段 " + cap.Fields.Count + " 个，出口 " +
+                                (string.IsNullOrEmpty(cap.ExitIp) ? "(未取到)" : cap.ExitIp + " " + cap.ExitWhere));
+                            Console.WriteLine();
+                            Console.WriteLine("  改完代码后再跑： --snapshot diff");
+                            Environment.ExitCode = 0;
+                        }
+                        else
+                        {
+                            Console.WriteLine("  ★ 保存失败: " + path);
+                            Environment.ExitCode = 1;
+                        }
+                        return;
+                    }
+
+                    if (sub == "show")
+                    {
+                        var cap = Snapshot.Collect();
+                        Console.WriteLine();
+                        Console.WriteLine("  当前环境（不写文件）:");
+                        Console.WriteLine();
+                        foreach (var f in cap.Fields)
+                        {
+                            if (f.Key == "status.ok") continue;
+                            Console.WriteLine("    " + Core.PadTo(f.Key, 30) + " = " + f.Value);
+                        }
+                        Console.WriteLine();
+                        Console.WriteLine("    出口 IP" + new string(' ', 24) + " = " +
+                            (string.IsNullOrEmpty(cap.ExitIp) ? "(未取到)" : cap.ExitIp + "  " + cap.ExitWhere));
+                        Environment.ExitCode = 0;
+                        return;
+                    }
+
+                    if (sub == "diff")
+                    {
+                        var baseCap = Snapshot.Load(path);
+                        if (baseCap == null)
+                        {
+                            Console.WriteLine();
+                            Console.WriteLine("  ★ 找不到基线文件: " + path);
+                            Console.WriteLine("    先跑一次： --snapshot save");
+                            Environment.ExitCode = 1;
+                            return;
+                        }
+
+                        Console.WriteLine();
+                        Console.WriteLine("  基线采集于 " + baseCap.CapturedAt + "（程序版本 " + baseCap.ExeVersion + "）");
+                        var cur = Snapshot.Collect();
+                        var changes = Snapshot.Diff(baseCap, cur, withExit);
+                        var report = Snapshot.FormatReport(changes, path);
+                        Console.WriteLine(report);
+
+                        // 退出码：0 = 无变化 / 2 = 有变化 / 3 = 有危险变化
+                        // 方便脚本里 if 判断
+                        var hasDanger = false;
+                        foreach (var ch in changes) if (ch.Kind == "DANGER") { hasDanger = true; break; }
+                        Environment.ExitCode = changes.Count == 0 ? 0 : (hasDanger ? 3 : 2);
+                        return;
+                    }
+
+                    Console.WriteLine();
+                    Console.WriteLine("  用法: ClashSwitch.exe --snapshot [save|show|diff] [路径] [--exit]");
+                    Console.WriteLine("    save   采集当前环境存成基线");
+                    Console.WriteLine("    show   只看当前环境，不写文件");
+                    Console.WriteLine("    diff   和基线比（--exit 连出口 IP 一起比）");
+                    Environment.ExitCode = 1;
+                    return;
+                }
+                if (a == "--settings")
+                {
+                    TryAttachConsole();
+                    Core.Initialize();
+
+                    var sp = Core.SettingsPathForCli();
+                    Console.WriteLine();
+                    Console.WriteLine("  设置文件: " + sp);
+                    Console.WriteLine("  " + (File.Exists(sp) ? "存在，schema_version 应 ≥ " + Core.SettingsSchemaVersion
+                                                    : "(还没生成过 —— 改任意设置后才会写出来)"));
+                    Console.WriteLine();
+
+                    Core.LoadSettings();
+                    Console.WriteLine("  schema_version    = " + Core.SettingsSchemaVersion + "（本程序支持）");
+                    Console.WriteLine("  hide_exit_ip      = " + Core.HideExitIp);
+                    Console.WriteLine("  webrtc_mode       = " + Core.WebRtcModeToValue(Core.WebRtcSetting));
+                    Console.WriteLine("  watch_enabled     = " + Core.WatchEnabled);
+                    Console.WriteLine("  watch_interval    = " + Core.WatchIntervalIndex + "（索引 0~3）");
+                    Console.WriteLine("  auto_heal         = " + Core.AutoHealEnabled);
+                    Console.WriteLine("  startup_check     = " + Core.StartupCheck);
+                    Console.WriteLine("  skip_restart      = " + Core.SkipRestart);
+                    Console.WriteLine("  theme             = " + Core.ThemeName);
+
+                    if (!string.IsNullOrEmpty(Core.SettingsMigrateWarning))
+                    {
+                        Console.WriteLine();
+                        Console.WriteLine("  [!!] " + Core.SettingsMigrateWarning);
+                        Environment.ExitCode = 2;
+                        return;
+                    }
+                    Environment.ExitCode = 0;
+                    return;
+                }
                 if (a == "--lang-restore" || a == "--lang-status")
                 {
                     TryAttachConsole();
@@ -3266,6 +3470,13 @@ namespace ClashSwitch
                     Console.WriteLine("  ClashSwitch.exe --claude-exit  探测 Claude 实际出口（含 IPv6）");
                     Console.WriteLine("  ClashSwitch.exe --ipv6 [status|off|on] [all|global]");
                     Console.WriteLine("                                 查看 / 关闭 / 恢复 IPv6");
+                    Console.WriteLine("  ClashSwitch.exe --settings     查看设置文件内容与 schema 版本");
+                    Console.WriteLine();
+                    Console.WriteLine("  ClashSwitch.exe --snapshot save           存一份环境基线（改代码前用）");
+                    Console.WriteLine("  ClashSwitch.exe --snapshot diff           和基线比，报告哪些变了");
+                    Console.WriteLine("  ClashSwitch.exe --snapshot diff --exit    连出口 IP 一起比");
+                    Console.WriteLine("  ClashSwitch.exe --snapshot show           只看当前环境，不写文件");
+                    Console.WriteLine("     退出码: 0 无变化 / 2 有变化 / 3 有危险变化");
                     Console.WriteLine();
                     Console.WriteLine("  全局开关（可加在任意命令上，顺序不限）");
                     Console.WriteLine("    --no-mask                    结果文件里保留完整 IP（默认会打码）");

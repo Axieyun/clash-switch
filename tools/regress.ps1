@@ -390,6 +390,63 @@ foreach ($of in $outFiles) {
 if ($leaked -eq 0) { Ok "运行时输出文件已脱敏（检查了 $($outFiles.Count) 个，公共 DNS / 文档段除外）" }
 
 # =====================================================================
+Section '8. 设置文件 schema 迁移'
+
+$settingsCli = & $exe --settings 2>&1 | Out-String
+if ($settingsCli -match 'schema_version\s+=\s+(\d+)') {
+    $sv = $Matches[1]
+    if ($sv -eq '1') { Ok "settings schema_version = 1（当前版本）" }
+    else { Bad "settings schema_version = $sv，期望 1" }
+} else {
+    Bad '--settings 没输出 schema_version（迁移逻辑没接上？）'
+}
+if ($settingsCli -match '\[!!\]') {
+    Bad '设置文件版本不兼容 —— 本次用的是默认值（见上面提示）'
+}
+
+# =====================================================================
+Section '9. 环境快照（改动前后应一致）'
+
+# 这一步是防「改 A 把 B 弄坏」的机器判据。
+# 逻辑：存一份当前基线 → 立刻再比一次 → 必须完全一致。
+# 如果连「什么都没改，比两次」都对不上，说明采集本身不稳定，
+# 那快照就没法用来判断回归 —— 比有 bug 更糟。
+$snapPath = Join-Path $env:TEMP ('snap-regress-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.txt')
+& $exe --snapshot save $snapPath 2>&1 | Out-Null
+if (-not (Test-Path $snapPath)) {
+    Bad '--snapshot save 没生成文件'
+} else {
+    $lines = ([IO.File]::ReadAllLines($snapPath) | Where-Object { $_ -notmatch '^#' -and $_ -ne '' }).Count
+    Ok "快照已保存（$lines 个字段）"
+
+    & $exe --snapshot diff $snapPath 2>&1 | Out-Null
+    $code = $LASTEXITCODE
+    if ($code -eq 0) { Ok '立刻重比：完全一致（采集稳定）' }
+    else { Bad "立刻重比就有差异（exit=$code）—— 快照采集不稳定，没法当回归基线用" }
+}
+Remove-Item $snapPath -Force -ErrorAction SilentlyContinue
+
+# 危险检测的单元验证：手工造一份「TUN 掉了」的基线，必须被判危险（exit=3）
+$badBase = Join-Path $env:TEMP ('snap-bad-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.txt')
+$cap = & $exe --snapshot show 2>&1 | Out-String
+$sb = New-Object System.Text.StringBuilder
+[void]$sb.AppendLine('format=1')
+[void]$sb.AppendLine('exe_version=test')
+[void]$sb.AppendLine('captured_at=test')
+[void]$sb.AppendLine('exit_ip=')
+[void]$sb.AppendLine('exit_where=')
+[void]$sb.AppendLine('status.ok=1')
+[void]$sb.AppendLine('tun.adapter_exists=1')      # 基线说「有」
+[void]$sb.AppendLine('tun.config_enabled=1')
+[void]$sb.AppendLine('net.proxy_enabled=1')
+[void]$sb.AppendLine('net.dns=加密 IP 型 (tls://1.1.1.1)')
+[IO.File]::WriteAllText($badBase, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+& $exe --snapshot diff $badBase 2>&1 | Out-Null
+if ($LASTEXITCODE -eq 3) { Ok '危险检测有效（TUN 从有到无 → exit=3）' }
+else { Bad "危险检测没生效（期望 exit=3，实际 $LASTEXITCODE）" }
+Remove-Item $badBase -Force -ErrorAction SilentlyContinue
+
+# =====================================================================
 Kill-App
 Write-Host ''
 Write-Host ('─' * 62) -ForegroundColor DarkGray
