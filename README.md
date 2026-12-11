@@ -1211,6 +1211,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\bump.ps1 4.9.4
 源码常量 + `build.ps1` 两处必须同步，脚本会读回来校验 ——
 手改漏一处，exe 的文件版本属性就会和程序自报的版本对不上。
 
+### 发版用一条命令
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\release.ps1 v4.9.6
+```
+
+它会依次做：
+
+1. 校验 exe 存在、源码版本号 == tag、**`docs/releases/<tag>.md` 存在且够长**
+2. 跑完整回归（失败就不发）
+3. 打包 zip + **解压后逐文件复查脱敏**（zip 是唯一真会发出去的东西）
+4. 打 tag、建 Release（`--notes-file` 用项目里那份）
+5. 清掉 `%TEMP%` 下的临时文件
+
+**发版说明写在 [`docs/releases/`](docs/releases/)，不是临时目录。**
+以前是 `%TEMP%\rn495.md`，发完就留在那儿没人管 —— 一次会话攒了 42 个文件，
+而且本地一份存档都没有，查旧版本改动只能上 GitHub 翻。
+
 ---
 
 ## 备份与回滚

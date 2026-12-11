@@ -346,48 +346,52 @@ if ($SkipUi) {
 # =====================================================================
 Section '7. 脱敏（真实 IP / 账号信息一律不许进仓库）'
 
+# ---- 7a. 真实 IP：用 leakscan.ps1 扫全仓库 ----
+#
+# 这里原来是硬编码黑名单（`\b54\.249\.` 之类）。后来废弃了，两个原因：
+#
+#   1. **漏报**：黑名单只能抓已知的那几段。新节点、新机场的光段全抓不到。
+#      「只检查已知坏样本」等于没检查。
+#
+#   2. **误报**：docs/releases 里的历史发版说明中，真实 IP 已经被打成
+#      `54.249.*.*` —— 那是**脱敏后的结果**，不是泄漏。但黑名单只匹配前缀，
+#      照样报错。误报多了人就会忽略告警，那等于没有告警。
+#
+# 现在统一用 tools\leakscan.ps1：它按 RFC 分类（保留段 / 私网 / 公共 DNS /
+# 版本号 / Clash fake-ip 全部排除），只看真正像公网出口的地址。
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\leakscan.ps1') -Path $root
+if ($LASTEXITCODE -eq 0) {
+    Ok '仓库内无真实 IP（leakscan 全仓库扫描）'
+} else {
+    Bad '仓库里有真实 IP（见上）'
+}
+
+# ---- 7c. 账号/域名类敏感串 ----
+#
+# 这类不是 IP，leakscan 管不到，仍然用黑名单。这些是**确定不该出现**的
+# 具体标识（机场域名、订阅 UUID、商家名），不会随节点变化而漏。
 $patterns = @(
-    '\b54\.249\.', '\b39\.115\.', '\b171\.229\.', '\b59\.11\.140',
-    '\b118\.221\.', '\b211\.209\.', '2406:da14', '\b61\.139', '\b61\.188',
-    'MangoProxy', 'jp2haozu', '63b3320d-b83c'
+    '2406:da14', 'MangoProxy', 'jp2haozu', '63b3320d-b83c'
 )
 $hit = 0
 foreach ($p in $patterns) {
-    # 必须排除本文件 —— 它自己就写着这些模式串，不排除会永远自匹配。
-    # （第一次跑就是被这个坑到，报了 4 个假失败。）
-    $r = & fastsh run "rg -n '$p' . --glob '!dist/**' --glob '!.git/**' --glob '!tools/regress.ps1'" 2>&1
+    # 排除扫描器自身 —— 它写着这些模式串，不排除会永远自匹配
+    $r = & fastsh run "rg -n '$p' . --glob '!dist/**' --glob '!.git/**' --glob '!tools/regress.ps1' --glob '!tools/leakscan.ps1'" 2>&1
     if ($LASTEXITCODE -eq 0 -and $r) { $hit++; Bad "命中 $p :"; $r | Select-Object -First 3 | ForEach-Object { Info $_ } }
 }
-if ($hit -eq 0) { Ok "仓库内无真实 IP / 账号信息（扫了 $($patterns.Count) 个模式）" }
+if ($hit -eq 0) { Ok "仓库内无账号类敏感串（扫了 $($patterns.Count) 个模式）" }
 
 # ---- 7b. 运行时输出文件必须脱敏 ----
 # 这些 .txt 是 CLI 跑出来的，不进 git（dist/ 被 .gitignore 挡着），
 # 但它们躺在用户磁盘上 —— 打包发出去就泄漏。所以脱敏要在这里守住。
+# 判断规则统一维护在 tools\leakscan.ps1，不在这里重写一遍。
 Write-Host ''
-$distDir = Join-Path $root 'dist'
-$outFiles = @('ip-risk.txt', 'scamalytics.txt', 'dns-leak.txt', 'claude-exit.txt', 'selftest.txt', 'webrtc-test.txt', 'node-scan.txt')
-$leaked = 0
-foreach ($of in $outFiles) {
-    $fp2 = Join-Path $distDir $of
-    if (-not (Test-Path $fp2)) { continue }
-    $body = [IO.File]::ReadAllText($fp2)
-    foreach ($m in [regex]::Matches($body, '(?:\d{1,3}\.){3}\d{1,3}')) {
-        $ip = $m.Value
-        $q = $ip.Split('.')
-        $skip = $false
-        foreach ($x in $q) { if ([int]$x -gt 255) { $skip = $true } }
-        if ($skip) { continue }
-        if ($ip -in @('1.1.1.1', '8.8.8.8', '223.5.5.5', '119.29.29.29', '114.114.114.114', '1.0.0.1', '8.8.4.4')) { continue }
-        $a = [int]$q[0]; $bb = [int]$q[1]
-        if ($a -eq 10 -or ($a -eq 172 -and $bb -ge 16 -and $bb -le 31) -or ($a -eq 192 -and $bb -eq 168) -or $a -eq 127) { continue }
-        if ($a -eq 192 -and $bb -eq 0 -and $q[2] -eq '2') { continue }
-        if ($a -eq 198 -and $bb -eq 51 -and $q[2] -eq '100') { continue }
-        if ($a -eq 203 -and $bb -eq 0 -and $q[2] -eq '113') { continue }
-        $leaked++
-        Bad "$of 里有未脱敏的真实 IP：$ip"
-    }
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\leakscan.ps1') -Path (Join-Path $root 'dist')
+if ($LASTEXITCODE -eq 0) {
+    Ok '运行时输出文件已脱敏（dist 全目录扫描）'
+} else {
+    Bad 'dist 下有未脱敏的真实 IP（见上）'
 }
-if ($leaked -eq 0) { Ok "运行时输出文件已脱敏（检查了 $($outFiles.Count) 个，公共 DNS / 文档段除外）" }
 
 # =====================================================================
 Section '8. 设置文件 schema 迁移'
