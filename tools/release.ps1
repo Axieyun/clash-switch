@@ -119,11 +119,34 @@ Write-Host ''
 Write-Host '── 4. 打 tag + 建 Release ──' -ForegroundColor Cyan
 
 $head = (git rev-parse HEAD).Trim()
-$existing = & gh api "repos/Axieyun/clash-switch/git/refs/tags/$Tag" 2>&1
-if ($LASTEXITCODE -eq 0) {
+
+# 查 tag 是否存在。
+#
+# 坑：gh api 对不存在的 ref 返回 404，而脚本开了
+# `$ErrorActionPreference = 'Stop'`，PowerShell 会把 stderr 当成终止性错误
+# 直接抛出 —— 结果「tag 不存在」这个**正常路径**反而让脚本崩了。
+#
+# 正确做法：临时把 stderr 重定向吞掉 + 关掉 Stop，只信 $LASTEXITCODE。
+$tagExists = $false
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    & gh api "repos/Axieyun/clash-switch/git/refs/tags/$Tag" 2>$null | Out-Null
+    $tagExists = ($LASTEXITCODE -eq 0)
+} catch {
+    $tagExists = $false
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+
+if ($tagExists) {
     Write-Host "  [!!] tag $Tag 已存在，跳过创建" -ForegroundColor Yellow
 } else {
     & gh api -X POST 'repos/Axieyun/clash-switch/git/refs' -f "ref=refs/tags/$Tag" -f "sha=$head" 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  [XX] 建 tag 失败" -ForegroundColor Red
+        exit 1
+    }
     Write-Host "  [OK] tag $Tag -> $($head.Substring(0,7))" -ForegroundColor Green
 }
 
