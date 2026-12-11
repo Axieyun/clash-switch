@@ -296,7 +296,7 @@ namespace ClashSwitch
             return Path.Combine(dir, "settings.ini");
         }
 
-        public const string Version = "4.9.3";
+        public const string Version = "4.9.4";
 
         /// <summary>
         /// 「我是一次提权重启交接过来的」标记。
@@ -450,6 +450,55 @@ namespace ClashSwitch
             if (string.IsNullOrEmpty(ip)) return "";
             if (!HideExitIp) return ip;
             return Util.MaskIp(ip);
+        }
+
+        // =================================================================
+        // 结果文件统一写入（默认脱敏）
+        //
+        // ## 为什么所有 CLI 输出都走这里
+        //
+        // 节点体检会往 `node-scan.txt` 写一整张表，里面是用户**全部真实节点**的
+        // 出口 IP。各条命令还有自己的 .txt 产物（ip-risk / scamalytics /
+        // dns-leak / claude-exit / webrtc-test / node-test）。
+        //
+        // 这些文件在 `dist/` 下、被 .gitignore 挡住，不进仓库 —— 但它们躺在
+        // 用户磁盘上。只要把 dist 整个打包发出去、或者用别的工具同步这个目录，
+        // 那些 IP 就全出去了。
+        //
+        // 用户当初就是因为「发行版 zip 里有真实 IP」删过整个仓库，
+        // 这个输出文件和那条是同一个漏水口。
+        //
+        // ## 默认脱敏，显式开关才给原文
+        //
+        //   --no-mask   任何写入都保留完整 IP
+        //   设置项      hide_exit_ip=1 时也强制脱敏（和界面上的「隐藏」按钮一致）
+        //
+        // 注意：**控制台输出不脱敏** —— 那是用户主动在看的，打码反而没法排查。
+        // 只有落盘的文件才处理。
+        // =================================================================
+
+        /// <summary>本次进程是否禁用脱敏（--no-mask）</summary>
+        public static bool NoMask;
+
+        /// <summary>
+        /// 按脱敏策略写一个结果文件。
+        /// 写失败静默 —— 调用方本来也都是 try/catch 包的。
+        /// </summary>
+        public static void SafeWrite(string path, string content)
+        {
+            try
+            {
+                var body = content ?? "";
+                if (!NoMask || HideExitIp)
+                    body = Util.MaskAllIps(body);
+
+                // 首行注明是否脱敏 —— 否则用户拿到一份打码文件会以为是程序出错了
+                if (!NoMask)
+                    body = "# IPs masked (use --no-mask for the full list)\r\n" + body;
+
+                File.WriteAllText(path, body, new UTF8Encoding(false));
+            }
+            catch { }
         }
 
         // =================================================================
@@ -2823,6 +2872,11 @@ namespace ClashSwitch
                 {
                     if (string.Equals(x, Core.RelaunchFlag, StringComparison.OrdinalIgnoreCase))
                         elevatedRelaunch = true;
+                    // --no-mask 也是「全局开关」而不是某个子命令的参数：
+                    // 摘掉它，但记住要禁用脱敏。这样它能跟任意子命令组合，
+                    // 顺序也不限（--node-scan --no-mask 和 --no-mask --node-scan 都行）。
+                    else if (string.Equals(x, "--no-mask", StringComparison.OrdinalIgnoreCase))
+                        Core.NoMask = true;
                     else
                         keep.Add(x);
                 }
@@ -2951,7 +3005,7 @@ namespace ClashSwitch
                     }
 
                     var outPath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "claude-exit.txt");
-                    try { File.WriteAllText(outPath, ClaudeExit.Format(ce), new UTF8Encoding(false)); } catch { }
+                    Core.SafeWrite(outPath, ClaudeExit.Format(ce));
 
                     Environment.ExitCode = string.IsNullOrEmpty(ce.Ip) ? 1
                         : (ClaudeExit.IsSupported(ce.EffectiveCountry) ? 0 : 2);
@@ -2990,7 +3044,7 @@ namespace ClashSwitch
                     Console.WriteLine(text);
 
                     var outPath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "ip-risk.txt");
-                    try { File.WriteAllText(outPath, text, new UTF8Encoding(false)); } catch { }
+                    Core.SafeWrite(outPath, text);
 
                     // 高风险退出码 2
                     Environment.ExitCode = cross.LevelValue >= 2 ? 2 : 0;
@@ -3035,7 +3089,7 @@ namespace ClashSwitch
                     Console.WriteLine(dump);
 
                     var fp = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "node-scan.txt");
-                    try { File.WriteAllText(fp, dump, new UTF8Encoding(false)); } catch { }
+                    Core.SafeWrite(fp, dump);
 
                     Environment.ExitCode = scan.Ok ? 0 : 1;
                     return;
@@ -3052,7 +3106,7 @@ namespace ClashSwitch
                     Console.WriteLine(dump2);
 
                     var fp2 = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "node-test.txt");
-                    try { File.WriteAllText(fp2, dump2, new UTF8Encoding(false)); } catch { }
+                    Core.SafeWrite(fp2, dump2);
 
                     Environment.ExitCode = tr.Ok ? 0 : 1;
                     return;
@@ -3133,7 +3187,7 @@ namespace ClashSwitch
                     var report = Scamalytics.Format(only);
 
                     var outPath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "scamalytics.txt");
-                    try { File.WriteAllText(outPath, report, new UTF8Encoding(false)); } catch { }
+                    Core.SafeWrite(outPath, report);
 
                     Console.WriteLine(report);
                     Environment.ExitCode = only != null && only.Ok ? 0 : 1;
@@ -3177,7 +3231,7 @@ namespace ClashSwitch
                         foreach (var x in res.Resolvers)
                             sb2.AppendLine(x.Ip + " | " + x.Country + " | " + x.City + " | " + x.Isp + " | " + x.Cc);
                         sb2.AppendLine((res.Leaked ? "LEAKED" : "OK") + ": " + res.Verdict);
-                        File.WriteAllText(outPath, sb2.ToString(), new UTF8Encoding(false));
+                        Core.SafeWrite(outPath, sb2.ToString());
                     }
                     catch { }
 
@@ -3190,7 +3244,7 @@ namespace ClashSwitch
                     Core.Initialize();
                     var r = WebRtcProbe.Run(msg => Console.WriteLine(msg));
                     var path = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "webrtc-test.txt");
-                    try { File.WriteAllText(path, r ?? "(null)", new UTF8Encoding(false)); } catch { }
+                    Core.SafeWrite(path, r ?? "(null)");
                     Environment.ExitCode = (r != null && r.Contains("[OK]")) ? 0 : 2;
                     return;
                 }
@@ -3212,6 +3266,13 @@ namespace ClashSwitch
                     Console.WriteLine("  ClashSwitch.exe --claude-exit  探测 Claude 实际出口（含 IPv6）");
                     Console.WriteLine("  ClashSwitch.exe --ipv6 [status|off|on] [all|global]");
                     Console.WriteLine("                                 查看 / 关闭 / 恢复 IPv6");
+                    Console.WriteLine();
+                    Console.WriteLine("  全局开关（可加在任意命令上，顺序不限）");
+                    Console.WriteLine("    --no-mask                    结果文件里保留完整 IP（默认会打码）");
+                    Console.WriteLine();
+                    Console.WriteLine("  说明：所有写到 exe 旁边的 .txt 默认把真实 IP 打成 aaa.bbb.*.*，");
+                    Console.WriteLine("        只保留前两段（够区分节点，不足以定位）。公共 DNS 和");
+                    Console.WriteLine("        文档保留段（192.0.2.x 等）原样保留。控制台输出不脱敏。");
                     Console.WriteLine("  ClashSwitch.exe --version    显示版本");
                     return;
                 }
@@ -3375,11 +3436,13 @@ namespace ClashSwitch
             try
             {
                 var dir = Path.GetDirectoryName(Application.ExecutablePath);
-                File.WriteAllText(Path.Combine(dir, "selftest.txt"), text, new UTF8Encoding(false));
+                // 走 SafeWrite：自检会打出真实出口 IP（[3] 出口探测那节），
+                // 以前这里是裸 File.WriteAllText，是唯一漏掉脱敏的输出。
+                Core.SafeWrite(Path.Combine(dir, "selftest.txt"), text);
             }
             catch
             {
-                try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "ClashSwitch-selftest.txt"), text, new UTF8Encoding(false)); }
+                try { Core.SafeWrite(Path.Combine(Path.GetTempPath(), "ClashSwitch-selftest.txt"), text); }
                 catch { }
             }
 

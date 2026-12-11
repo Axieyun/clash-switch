@@ -360,6 +360,35 @@ foreach ($p in $patterns) {
 }
 if ($hit -eq 0) { Ok "仓库内无真实 IP / 账号信息（扫了 $($patterns.Count) 个模式）" }
 
+# ---- 7b. 运行时输出文件必须脱敏 ----
+# 这些 .txt 是 CLI 跑出来的，不进 git（dist/ 被 .gitignore 挡着），
+# 但它们躺在用户磁盘上 —— 打包发出去就泄漏。所以脱敏要在这里守住。
+Write-Host ''
+$distDir = Join-Path $root 'dist'
+$outFiles = @('ip-risk.txt', 'scamalytics.txt', 'dns-leak.txt', 'claude-exit.txt', 'selftest.txt', 'webrtc-test.txt', 'node-scan.txt')
+$leaked = 0
+foreach ($of in $outFiles) {
+    $fp2 = Join-Path $distDir $of
+    if (-not (Test-Path $fp2)) { continue }
+    $body = [IO.File]::ReadAllText($fp2)
+    foreach ($m in [regex]::Matches($body, '(?:\d{1,3}\.){3}\d{1,3}')) {
+        $ip = $m.Value
+        $q = $ip.Split('.')
+        $skip = $false
+        foreach ($x in $q) { if ([int]$x -gt 255) { $skip = $true } }
+        if ($skip) { continue }
+        if ($ip -in @('1.1.1.1', '8.8.8.8', '223.5.5.5', '119.29.29.29', '114.114.114.114', '1.0.0.1', '8.8.4.4')) { continue }
+        $a = [int]$q[0]; $bb = [int]$q[1]
+        if ($a -eq 10 -or ($a -eq 172 -and $bb -ge 16 -and $bb -le 31) -or ($a -eq 192 -and $bb -eq 168) -or $a -eq 127) { continue }
+        if ($a -eq 192 -and $bb -eq 0 -and $q[2] -eq '2') { continue }
+        if ($a -eq 198 -and $bb -eq 51 -and $q[2] -eq '100') { continue }
+        if ($a -eq 203 -and $bb -eq 0 -and $q[2] -eq '113') { continue }
+        $leaked++
+        Bad "$of 里有未脱敏的真实 IP：$ip"
+    }
+}
+if ($leaked -eq 0) { Ok "运行时输出文件已脱敏（检查了 $($outFiles.Count) 个，公共 DNS / 文档段除外）" }
+
 # =====================================================================
 Kill-App
 Write-Host ''

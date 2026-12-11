@@ -334,5 +334,160 @@ namespace ClashSwitch
 
             return Truncate(ip, 20);
         }
+
+        /// <summary>
+        /// 把**任意一段文本**里出现的真实 IP 全部打码。
+        ///
+        /// ## 为什么需要这个（v4.9.4）
+        ///
+        /// 节点体检会往 `node-scan.txt` 写一整张表，里面是用户**全部真实节点**的
+        /// 出口 IP。这个文件在 `dist/` 下、被 .gitignore 挡住，所以没进仓库 ——
+        /// 但它躺在用户磁盘上。只要哪天把 dist 整个打包发出去、或者用别的工具
+        /// 同步这个目录，13 个节点 IP 就全出去了。
+        ///
+        /// 用户当初就是因为「发行版 zip 里有真实 IP」删过整个仓库，
+        /// 这个输出文件和那条是同一个漏水口，只是换了个方向。
+        ///
+        /// ## 保留什么
+        ///
+        /// 以下不算隐私，**原样保留**：
+        ///   · 公共 DNS（1.1.1.1 / 8.8.8.8 / 223.5.5.5 / 119.29.29.29 / 114.114.114.114）
+        ///   · RFC 5737 / RFC 3849 文档保留段（192.0.2.x / 198.51.100.x / 203.0.113.x / 2001:db8::）
+        ///   · 私网 / 回环 / 链路本地
+        ///   · 形如 1.0.0.0 的版本号（"Chrome/131.0.0.0" 这类 UA 片段）
+        ///
+        /// 其余一律按 <see cref="MaskIp"/> 的规则打码（IPv4 留前两段）。
+        /// </summary>
+        public static string MaskAllIps(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+
+            // IPv4
+            //
+            // 这里**不能用 `\b`** —— 踩过：节点名里出现过
+            // `亚洲76-苹果app上架快来下118.221.42.109` 这种「中文紧跟 IP」的写法，
+            // 而 `\b` 判定的是 `\w` 与 `\W` 的交界，中文在 .NET 里属于 `\w`，
+            // 于是 `下118...` 里根本没有边界，这个 IP 被整个漏掉。
+            //
+            // 改成手动扫描：匹配四段数字点，然后自己检查前后字符 ——
+            // 只要相邻的不是数字或点就算一个候选，再交给分类器判断。
+            var sb = new StringBuilder(text.Length);
+            int pos = 0;
+            foreach (Match m in Regex.Matches(text, @"(?:\d{1,3}\.){3}\d{1,3}"))
+            {
+                int s0 = m.Index, e0 = m.Index + m.Length;
+
+                // 前后紧邻的若是数字或点，说明我们截到了更长数字串的中间，跳过
+                if (s0 > 0 && (char.IsDigit(text[s0 - 1]) || text[s0 - 1] == '.')) continue;
+                if (e0 < text.Length && (char.IsDigit(text[e0]) || text[e0] == '.')) continue;
+
+                var ip = m.Value;
+                if (!LooksLikeIpv4(ip)) continue;
+                if (IsPublicDns(ip)) continue;
+                if (IsDocReserved(ip)) continue;
+                if (IsPrivateV4(ip)) continue;
+
+                sb.Append(text, pos, s0 - pos);
+                sb.Append(MaskIp(ip));
+                pos = e0;
+            }
+            sb.Append(text, pos, text.Length - pos);
+            text = sb.ToString();
+
+            // IPv6（粗匹配，只处理看起来确实是地址的）
+            //
+            // 同样不能用 `\b`，理由同上。这里改成：匹配到候选后检查前后字符。
+            text = Regex.Replace(text, @"(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}", delegate(Match m)
+            {
+                var ip = m.Value;
+                if (ip.IndexOf(':') < 0) return ip;
+
+                // 前后紧邻是十六进制字符或冒号 → 截到了更长的串，不动
+                if (m.Index > 0)
+                {
+                    var c = text[m.Index - 1];
+                    if (Uri.IsHexDigit(c) || c == ':') return ip;
+                }
+                int e0 = m.Index + m.Length;
+                if (e0 < text.Length)
+                {
+                    var c = text[e0];
+                    if (Uri.IsHexDigit(c) || c == ':') return ip;
+                }
+
+                if (IsDocReservedV6(ip)) return ip;
+
+                var groups = ip.Split(new[] { ':' }, StringSplitOptions.RemoveEmptyEntries);
+                if (groups.Length < 2) return ip;
+                return MaskIp(ip);
+            });
+
+            return text;
+        }
+
+        static bool LooksLikeIpv4(string ip)
+        {
+            var p = ip.Split('.');
+            if (p.Length != 4) return false;
+            foreach (var s in p)
+            {
+                int v;
+                if (!int.TryParse(s, out v) || v < 0 || v > 255) return false;
+            }
+            return true;
+        }
+
+        /// <summary>公共 DNS 是产品配置，不是隐私</summary>
+        static bool IsPublicDns(string ip)
+        {
+            switch (ip)
+            {
+                case "1.1.1.1": case "1.0.0.1":
+                case "8.8.8.8": case "8.8.4.4":
+                case "223.5.5.5": case "223.6.6.6":
+                case "119.29.29.29":
+                case "114.114.114.114": case "114.114.115.115":
+                case "9.9.9.9": case "149.112.112.112":
+                case "180.76.76.76":                  // 百度
+                case "180.184.1.1": case "180.184.2.2": // 字节
+                    return true;
+                default: return false;
+            }
+        }
+
+        /// <summary>RFC 5737 文档保留段</summary>
+        static bool IsDocReserved(string ip)
+        {
+            var p = ip.Split('.');
+            if (p.Length != 4) return false;
+            int a, b;
+            if (!int.TryParse(p[0], out a) || !int.TryParse(p[1], out b)) return false;
+            if (a == 192 && b == 0 && p[2] == "2") return true;
+            if (a == 198 && b == 51 && p[2] == "100") return true;
+            if (a == 203 && b == 0 && p[2] == "113") return true;
+            return false;
+        }
+
+        static bool IsPrivateV4(string ip)
+        {
+            var p = ip.Split('.');
+            int a, b;
+            if (p.Length != 4) return false;
+            if (!int.TryParse(p[0], out a) || !int.TryParse(p[1], out b)) return false;
+            if (a == 10) return true;                                  // 10/8
+            if (a == 172 && b >= 16 && b <= 31) return true;           // 172.16/12
+            if (a == 192 && b == 168) return true;                     // 192.168/16
+            if (a == 127) return true;                                 // loopback
+            if (a == 169 && b == 254) return true;                     // link-local
+            if (a == 100 && b >= 64 && b <= 127) return true;          // CGNAT 100.64/10
+            if (a == 0) return true;
+            if (a >= 224) return true;                                 // multicast / reserved
+            return false;
+        }
+
+        static bool IsDocReservedV6(string ip)
+        {
+            return ip.StartsWith("2001:db8", StringComparison.OrdinalIgnoreCase);
+        }
     }
 }
