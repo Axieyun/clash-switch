@@ -158,14 +158,12 @@ namespace ClashSwitch
         {
             try
             {
-                var wa = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea;
                 var b = f.Bounds;
-
-                // 最小化残留的 (-32000, -32000)，或者完全在主屏之外
-                var offscreen = b.X < wa.Left - b.Width || b.X > wa.Right ||
-                                b.Y < wa.Top - b.Height || b.Y > wa.Bottom;
-
-                if (!offscreen) return;
+                foreach (var monitor in Screen.AllScreens) {
+                    var visible = Rectangle.Intersect(monitor.WorkingArea, b);
+                    if (visible.Width >= 100 && visible.Height >= 40 && b.Top >= monitor.WorkingArea.Top) return;
+                }
+                var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
 
                 // 优先用主窗体记住的正常位置
                 var main = f as MainForm;

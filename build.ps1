@@ -190,6 +190,7 @@ if ($iconPath -and (Test-Path $iconPath)) {
 $cscArgs += '/out:' + $exe
 $cscArgs += $asmInfo
 $srcDir = Join-Path $root 'src'
+$cscArgs += ('/win32manifest:' + (Join-Path $srcDir 'ClashSwitch.manifest'))
 Get-ChildItem $srcDir -Filter '*.cs' | Sort-Object Name | ForEach-Object {
   $cscArgs += $_.FullName
 }

@@ -110,7 +110,7 @@ namespace ClashSwitch
             if (servers.Count == 0)
             {
                 log("    未收集到解析器 —— DNS 可能已加密（DoH/DoT），或域名被拦截");
-                r.Verdict = "未检测到泄露（无解析器记录）";
+                r.Verdict = "无法判断（无解析器记录）";
                 r.Detail = "可能已加密或域名被拦截";
                 return r;
             }

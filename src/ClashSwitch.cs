@@ -1588,8 +1588,8 @@ namespace ClashSwitch
                 string wantWin;
                 if (Data.TzMap.TryGetValue(exit.Timezone, out wantWin))
                 {
-                    var current = TimeZoneInfo.Local.Id;
-                    if (current != wantWin)
+                    var current = s.Timezone;
+                    if (!string.IsNullOrEmpty(current) && current != wantWin)
                     {
                         alerts.Add(new WatchAlert
                         {
@@ -1607,10 +1607,10 @@ namespace ClashSwitch
                 string wantLang;
                 if (Data.CountryLang.TryGetValue(exit.Country, out wantLang))
                 {
-                    var st = GetStatus();
-                    if (!string.IsNullOrEmpty(st.BrowserLang))
+                    if (!string.IsNullOrEmpty(s.BrowserLang))
                     {
-                        var langParts = st.BrowserLang.Split(',');                        var first = langParts.Length > 0 ? langParts[0].Trim() : "";
+                        var langParts = s.BrowserLang.Split(',');
+                        var first = langParts.Length > 0 ? langParts[0].Trim() : "";
                         if (!first.Equals(wantLang, StringComparison.OrdinalIgnoreCase))
                         {
                             alerts.Add(new WatchAlert
@@ -2592,68 +2592,77 @@ namespace ClashSwitch
             // 诊断用：配置说 TUN 开着，网卡却不存在，是最常见的陷阱
             public bool TunConfigEnabled;
             public bool TunAdapterExists;
+            public bool TunUp { get { return TunAdapterExists && TunState == "开启"; } }
+            public bool TunReadFailed, ProxyReadFailed;
             public bool ProxyEnabled;
             public string ProxyServer = "";
         }
 
-        // 返回一条条「看起来不对」的说明。空表示一切正常。
+        // The manual check and heartbeat only report observations. Never run a repair here.
         public static List<string> Diagnose(StatusInfo s, ExitInfo exit)
         {
             var list = new List<string>();
+            if (s == null) { list.Add("无法读取当前状态"); return list; }
+            if (s.TunReadFailed) list.Add("无法读取内核 TUN 状态，请确认内核正在运行");
+            if (s.TunState == "(未知)") list.Add("未能读取系统网卡状态");
+            else if (s.TunConfigEnabled && !s.TunUp)
+                list.Add(s.TunAdapterExists ? "内核已开启 TUN，但网卡 " + s.TunName + " 未运行" :
+                                             "内核已开启 TUN，但未找到运行中的 TUN 网卡");
+            else if (!s.TunReadFailed && !s.TunConfigEnabled && s.TunUp)
+                list.Add("当前内核的 TUN 已关闭，系统仍有活动网卡 " + s.TunName + "，请核对归属");
+            if (s.TunConfigEnabled && s.AutoRoute == "关闭") list.Add("TUN 自动路由已关闭，请核对自定义路由");
+            if (s.ProxyReadFailed) list.Add("无法读取系统代理状态");
+            else if (s.ProxyEnabled && String.IsNullOrWhiteSpace(s.ProxyServer))
+                list.Add("系统代理开关已打开，但没有读到代理地址");
+            else if (!s.TunUp && !s.ProxyEnabled && s.TunState != "(未知)" && !s.TunReadFailed)
+                list.Add("未发现活动的 TUN 网卡，系统代理也已关闭。若已选择本地直连，可忽略此项");
 
-            if (s == null) return list;
-
-            // 1. 配置说 TUN 开着，网卡却不存在 —— 最常见
-            if (s.TunConfigEnabled && !s.TunAdapterExists)
+            if (exit == null || !exit.Ok || String.IsNullOrWhiteSpace(exit.Ip) || String.IsNullOrWhiteSpace(exit.Country))
+                list.Add("出口查询不完整，无法核对出口地区、时区和语言");
+            else if (exit.Source != "手动指定")
             {
-                list.Add("TUN 配置为开启，但系统里没有 TUN 网卡 —— Clash 内核没有加载新配置。");
-                list.Add("解决办法：重启 Clash，或在 Clash 界面里把 TUN 关掉再打开。");
-            }
-
-            // 2. 网卡不在，系统代理也没开 → 完全直连
-            if (!s.TunAdapterExists && !s.ProxyEnabled)
-            {
-                list.Add("TUN 关闭且系统代理未开启 —— 当前所有流量都是直连，出口 IP 显示本机真实地址。");
-            }
-
-            // 3. 出口在中国大陆
-            if (exit != null && exit.Ok && string.Equals(exit.Country, "CN", StringComparison.OrdinalIgnoreCase))
-            {
-                list.Add("出口 IP 属于中国大陆（" + exit.City + "）—— 代理没有生效。");
-            }
-
-            // 4. TUN 开着，但物理网卡还在用路由器 / 国内 DNS。
-            //    Windows 会把同一个查询并发发给所有网卡，检测页就会看到中国大陆解析器。
-            if (s.TunAdapterExists)
-            {
-                try
-                {
-                    foreach (var ni in GetUplinkAdapters())
-                    {
-                        var v4 = ni.GetIPProperties().DnsAddresses
-                            .Where(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                            .Select(a => a.ToString()).ToArray();
-                        if (v4.Length == 0) continue;
-
-                        var domestic = v4.Any(ip =>
-                            ip.StartsWith("192.168.") || ip.StartsWith("10.") ||
-                            ip.StartsWith("172.16.") || ip.StartsWith("172.17.") ||
-                            ip.StartsWith("172.18.") || ip.StartsWith("172.19.") ||
-                            ip == "223.5.5.5" || ip == "119.29.29.29" || ip == "114.114.114.114");
-
-                        if (domestic)
-                        {
-                            list.Add(ni.Name + " 的 DNS 还是 " + string.Join(", ", v4) +
-                                     " —— 物理网卡仍在问路由器/运营商，检测页会报中国大陆 DNS 泄露。");
-                            list.Add("解决办法：以管理员身份运行本程序，重新切一次「全局 TUN 模式」。");
-                        }
+                if (String.Equals(exit.Country, "CN", StringComparison.OrdinalIgnoreCase))
+                    list.Add("本次出口位于中国大陆，请确认是否符合预期");
+                if (s.TunConfigEnabled || s.TunUp || s.ProxyEnabled) {
+                    string zone, lang;
+                    if (String.IsNullOrEmpty(s.Timezone) || String.IsNullOrEmpty(exit.Timezone)
+                        || !Data.TzMap.TryGetValue(exit.Timezone, out zone))
+                        list.Add("时区信息不足，未能核对系统时区");
+                    else if (!String.Equals(zone, s.Timezone, StringComparison.OrdinalIgnoreCase))
+                        list.Add("系统时区为 " + s.Timezone + "，出口参考时区为 " + zone);
+                    if (!Data.CountryLang.TryGetValue(exit.Country, out lang) || String.IsNullOrWhiteSpace(s.BrowserLang)
+                        || s.BrowserLang.StartsWith("("))
+                        list.Add("未能核对浏览器首选语言与出口地区");
+                    else {
+                        var first = s.BrowserLang.Split(',')[0].Trim();
+                        if (!String.Equals(first, lang, StringComparison.OrdinalIgnoreCase))
+                            list.Add("浏览器首选语言为 " + first + "，出口地区 " + exit.Country + " 的参考语言为 " + lang);
                     }
                 }
-                catch { }
             }
 
+            // Adapter DNS settings alone cannot establish which resolver actually replied.
+            if (s.TunUp) {
+                try {
+                    foreach (var ni in GetUplinkAdapters()) {
+                        var local = ni.GetIPProperties().DnsAddresses.Where(IsLocalDns).ToArray();
+                        if (local.Length > 0)
+                            list.Add(ni.Name + " 配有内网或国内 DNS，是否泄露请以解析器实测为准");
+                    }
+                } catch { list.Add("未能读取上行网卡 DNS"); }
+            }
             return list;
         }
+
+        internal static bool IsLocalDns(IPAddress ip)
+        {
+            var b = ip.GetAddressBytes();
+            if (b.Length != 4) return false;
+            return b[0] == 10 || (b[0] == 192 && b[1] == 168) ||
+                (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+                Regex.IsMatch(ip.ToString(), @"^(223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|114\.114\.114\.114)$");
+        }
+
         public static StatusInfo GetStatus()
         {
             var s = new StatusInfo
@@ -2712,7 +2721,7 @@ namespace ClashSwitch
                     {
                         s.TunName = n;
                         s.TunState = ni.OperationalStatus == OperationalStatus.Up ? "开启" : "关闭";
-                        break;
+                        if (s.TunState == "开启") break;
                     }
                 }
                 if (string.IsNullOrEmpty(s.TunName))
@@ -2738,9 +2747,10 @@ namespace ClashSwitch
                         s.ProxyEnabled = pe != null && ToIntSafe(pe) != 0;
                         s.ProxyServer = (key.GetValue("ProxyServer") as string) ?? "";
                     }
+                    else s.ProxyReadFailed = true;
                 }
             }
-            catch { }
+            catch { s.ProxyReadFailed = true; }
 
             // 系统时区
             try
@@ -2777,7 +2787,7 @@ namespace ClashSwitch
         // =================================================================
         // 主流程
         // =================================================================
-        public static void RunSwitch(SwitchMode mode, SwitchOptions opts, Action<string> log)
+        public static bool RunSwitch(SwitchMode mode, SwitchOptions opts, Action<string> log)
         {
             log("");
             log("========== 切换到 " + (mode == SwitchMode.Proxy ? "全局 TUN 模式" : "本地直连模式") + " ==========");
@@ -2825,7 +2835,11 @@ namespace ClashSwitch
             // ---- 2. 写 Clash 配置 ----
             log("");
             log("[2/5] 写 Clash 配置（DNS + TUN）");
-            WriteClashConfig(mode, log);
+            if (!WriteClashConfig(mode, log))
+            {
+                log("========== 已停止，未执行第 3 至 5 步 ==========");
+                return false;
+            }
 
             // ---- 3. 系统网络 + 时区 ----
             log("");
@@ -2896,6 +2910,7 @@ namespace ClashSwitch
 
             log("");
             log("========== 完成 ==========");
+            return true;
         }
     }
 

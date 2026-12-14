@@ -57,7 +57,7 @@ namespace ClashSwitch
             using (var brush = new SolidBrush(_bg))
                 g.FillPath(brush, path);
 
-            TextRenderer.DrawText(g, _text, Fonts.Small, ClientRectangle, _fg,
+            TextRenderer.DrawText(g, _text, Font, ClientRectangle, _fg,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
     }
@@ -152,6 +152,14 @@ namespace ClashSwitch
     internal class FlatButton : Button
     {
         Color _normal, _hover, _press;
+        Color? _feedback;
+        public void ShowResult(string label, Color? color)
+        {
+            Text = label;
+            _feedback = color;
+            Invalidate();
+        }
+
         bool _isHover, _isPress;
 
         public FlatButton(Color normal, Color hover, Color press)
@@ -177,7 +185,8 @@ namespace ClashSwitch
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
-            var baseColor = _isPress ? _press : (_isHover ? _hover : _normal);
+            var baseColor = _isPress ? _press : (_feedback ?? (_isHover ? _hover : _normal));
+            if (_feedback.HasValue && _isHover && !_isPress) baseColor = Lighten(baseColor, 1.06f);
 
             // 圆角填充（上亮下暗的微渐变，营造立体感）
             var rect = new Rectangle(0, 0, Width - 1, Height - 1);
@@ -201,7 +210,7 @@ namespace ClashSwitch
                 TextFormatFlags.EndEllipsis);
 
             // 禁用态
-            if (!Enabled)
+            if (!Enabled && !_feedback.HasValue)
             {
                 using (var veil = new SolidBrush(Color.FromArgb(140, Skin.Cur.Bg0)))
                 using (var path = UI.Rounded(rect, Skin.Cur.Radius))

@@ -152,11 +152,11 @@ namespace ClashSwitch
                 // 标题嵌在左边框上
                 if (!string.IsNullOrEmpty(title))
                 {
-                    var sz = TextRenderer.MeasureText(title, Fonts.Small);
-                    var box = new Rectangle(Metrics.Padding, -1, sz.Width + 8, 16);
+                    var sz = TextRenderer.MeasureText(g, title, p.Font);
+                    var box = new Rectangle(Math.Max(8, sz.Height), 0, sz.Width + 8, sz.Height);
                     using (var brush = new SolidBrush(Skin.Cur.Bg1))
                         g.FillRectangle(brush, box);
-                    TextRenderer.DrawText(g, title, Fonts.Small, box,
+                    TextRenderer.DrawText(g, title, p.Font, box,
                         Skin.Cur.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
                 }
             };
