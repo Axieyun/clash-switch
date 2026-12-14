@@ -1081,20 +1081,34 @@ namespace ClashSwitch
         async Task RunIpRiskAsync()
         {
             Log("", Skin.Cur.TextMuted);
-            Log("正在查询出口 IP 的风险画像（两个数据源，约 2 秒）…", Skin.Cur.Info);
+            Log("正在查询出口 IP 的风险画像…", Skin.Cur.Info);
             _btnIpRisk.Enabled = false;
             try
             {
-                // QueryIpOnly 是网络调用（打 icanhazip / ipinfo 等），
-                // 不能放在 UI 线程上 —— 拿不到时它会耗到预算上限，界面就冻住
-                var ip = _exit != null && _exit.Ok
-                    ? _exit.Ip
-                    : await Task.Run(() => Core.QueryIpOnly());
+                // 先复用界面上已有的出口信息，不可用才重新探测。
+                //
+                // 曾经想「每次都重新探测」—— 那样最坏要跑两轮，
+                // 每轮预算 6 秒，用户点一下要等十几秒。
+                // v4.9.3 修过的「好卡」就是同一类问题（心跳在 UI 线程跑 GetStatus），
+                // 别为了「数据新鲜」把等待时间翻倍。
+                //
+                // 判据用 Core.IsExitAddress 而不是 Ok：
+                // 手动指定国家后 Ok=true 但 Ip 是空的，只看 Ok 会把空地址放过去。
+                var ip = _exit != null && Core.IsExitAddress(_exit.Ip) ? _exit.Ip : null;
+
                 if (string.IsNullOrEmpty(ip))
                 {
-                    LogErr("取不到出口 IP");
+                    // 界面上的数据不可用，才走网络。QueryIpOnly 是网络调用
+                    // （打 icanhazip / ipinfo 等），不能放在 UI 线程上 ——
+                    // 拿不到时它会耗到预算上限，界面就冻住。
+                    ip = await Task.Run(() => Core.QueryIpOnly());
+                }
+                if (string.IsNullOrEmpty(ip))
+                {
+                    LogErr("多个探测接口均未返回可用的出口 IP。请检查当前节点连接及 DNS 解析是否正常。");
                     return;
                 }
+                Log("  本次探测  " + Core.MaskIp(ip), Skin.Cur.Info);
 
                 // 两个源并发跑 —— 串行要 4 秒，并发只要 2 秒（慢的那个决定总时长）
                 var riskTask = Task.Run(() => IpRisk.Query(ip));
@@ -1103,12 +1117,18 @@ namespace ClashSwitch
 
                 var prof = riskTask.Result;
                 var sa = saTask.Result;
-                if (prof == null && sa == null)
+                // 判「有没有拿到东西」不能只看 null：
+                // IpRisk.Query 失败时可能返回一个字段全空的对象，
+                // 那样 prof != null 但其实什么都没查到，会把「IP 位置 属性」
+                // 全打印成空白。Source 为空是可靠的「没查到」信号。
+                var profOk = prof != null && !String.IsNullOrEmpty(prof.Source);
+                var saOk = sa != null && sa.Ok;
+                if (!profOk && !saOk)
                 {
-                    LogErr("查询失败（接口不通或被限流）");
+                    LogErr("已取得出口 IP，两个画像数据源均未返回有效结果（接口不通或被限流）。");
                     return;
                 }
-                if (prof == null)
+                if (!profOk)
                 {
                     prof = new IpRisk.Profile { Ip = ip, Source = "（主数据源不可用，仅 Scamalytics）" };
                 }
@@ -1119,7 +1139,7 @@ namespace ClashSwitch
                     : (prof.IsDatacenter ? Skin.Cur.Warning : Skin.Cur.Success);
 
                 Log("", Skin.Cur.TextMuted);
-                Log("  IP        " + prof.Ip, Skin.Cur.TextPrimary);
+                Log("  IP        " + Core.MaskIp(prof.Ip), Skin.Cur.TextPrimary);
                 if (!string.IsNullOrEmpty(prof.Country))
                     Log("  位置      " + prof.Country + " " + prof.Region + " " + prof.City, Skin.Cur.TextSecondary);
                 Log("  属性      " + prof.Summary(), attrColor);
@@ -1136,11 +1156,11 @@ namespace ClashSwitch
 
                 // ---- 第二个数据源 ----
                 Log("", Skin.Cur.TextMuted);
-                if (sa != null && sa.Ok)
+                if (saOk)
                 {
                     var saColor = sa.Level() >= 2 ? Skin.Cur.Danger
                         : (sa.Level() == 1 ? Skin.Cur.Warning : Skin.Cur.Success);
-                    Log("  来源      Scamalytics  " + sa.Ip, Skin.Cur.TextPrimary);
+                    Log("  来源      Scamalytics  " + Core.MaskIp(sa.Ip), Skin.Cur.TextPrimary);
                     Log("  欺诈分    " + sa.Score + "/100  " + sa.RiskText(), saColor);
                     Log("  机房代理  " + sa.ProxyText(), saColor);
                     if (!string.IsNullOrEmpty(sa.Asn))
