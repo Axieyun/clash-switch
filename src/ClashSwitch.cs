@@ -788,7 +788,7 @@ namespace ClashSwitch
                     var cc = ExtractCountry(obj);
                     var tz = ExtractTz(obj);
 
-                    if (string.IsNullOrEmpty(ipGot)) { errs.Add(src.Name + ": 无 IP"); return; }
+                    if (!IsExitAddress(ipGot)) { errs.Add(src.Name + ": 无有效出口 IP"); return; }
                     if (string.IsNullOrEmpty(cc) && string.IsNullOrEmpty(tz))
                     {
                         errs.Add(src.Name + ": 无地理字段");
@@ -874,6 +874,23 @@ namespace ClashSwitch
             return s;
         }
 
+        // A country override can have Ok=true with no address. A location lookup
+        // failure can have Ok=false with a perfectly usable address.
+        internal static bool IsExitAddress(string ip)
+        {
+            IPAddress addr;
+            return Util.IsIp(ip) && IPAddress.TryParse(ip, out addr)
+                && !IPAddress.IsLoopback(addr) && !addr.Equals(IPAddress.Any)
+                && !addr.Equals(IPAddress.IPv6Any) && !addr.IsIPv6LinkLocal
+                && !addr.IsIPv6Multicast && !IpRisk.IsPrivateAddress(ip);
+        }
+
+        internal static string RiskAddress(ExitInfo exit)
+        {
+            if (exit != null && IsExitAddress(exit.Ip)) return exit.Ip;
+            return QueryIpOnly();
+        }
+
         // 只查 IP
         public static string QueryIpOnly(int budgetMs = 5500)
         {
@@ -898,7 +915,7 @@ namespace ClashSwitch
                     // 纯 IPv6 环境下（比如只有 Teredo / 原生 v6），
                     // 原来的 IPv4-only 正则会永远返回 null，
                     // 导致「取不到出口 IP」的假故障。
-                    if (Util.IsIp(raw))
+                    if (IsExitAddress(raw))
                         Interlocked.CompareExchange(ref hit[0], raw, null);
                 }
                 catch { }

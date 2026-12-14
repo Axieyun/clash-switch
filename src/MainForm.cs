@@ -1081,20 +1081,22 @@ namespace ClashSwitch
         async Task RunIpRiskAsync()
         {
             Log("", Skin.Cur.TextMuted);
-            Log("正在查询出口 IP 的风险画像（两个数据源，约 2 秒）…", Skin.Cur.Info);
+            Log("正在重新探测出口 IP 并查询风险画像…", Skin.Cur.Info);
             _btnIpRisk.Enabled = false;
             try
             {
-                // QueryIpOnly 是网络调用（打 icanhazip / ipinfo 等），
-                // 不能放在 UI 线程上 —— 拿不到时它会耗到预算上限，界面就冻住
-                var ip = _exit != null && _exit.Ok
-                    ? _exit.Ip
-                    : await Task.Run(() => Core.QueryIpOnly());
+                // Reuse one fresh result for both providers. A stale UI snapshot can
+                // refer to a previous node or contain only a manual country code.
+                var current = await Task.Run(() => Core.GetExitInfo());
+                var ip = await Task.Run(() => Core.RiskAddress(current));
                 if (string.IsNullOrEmpty(ip))
                 {
-                    LogErr("取不到出口 IP");
+                    LogErr("多个探测接口均未返回可用的出口 IP。请检查当前节点连接及 Verge 日志中的 DNS 解析错误。");
                     return;
                 }
+                var source = current != null && current.Ip == ip && !string.IsNullOrEmpty(current.Source)
+                    ? current.Source : "通用出口";
+                Log("  本次探测  " + source + "  " + Core.MaskIp(ip), Skin.Cur.Info);
 
                 // 两个源并发跑 —— 串行要 4 秒，并发只要 2 秒（慢的那个决定总时长）
                 var riskTask = Task.Run(() => IpRisk.Query(ip));
@@ -1103,12 +1105,12 @@ namespace ClashSwitch
 
                 var prof = riskTask.Result;
                 var sa = saTask.Result;
-                if (prof == null && sa == null)
+                if ((prof == null || String.IsNullOrEmpty(prof.Source)) && (sa == null || !sa.Ok))
                 {
-                    LogErr("查询失败（接口不通或被限流）");
+                    LogErr("已取得出口 IP，两个画像数据源均未返回有效结果。");
                     return;
                 }
-                if (prof == null)
+                if (prof == null || String.IsNullOrEmpty(prof.Source))
                 {
                     prof = new IpRisk.Profile { Ip = ip, Source = "（主数据源不可用，仅 Scamalytics）" };
                 }
@@ -1119,7 +1121,7 @@ namespace ClashSwitch
                     : (prof.IsDatacenter ? Skin.Cur.Warning : Skin.Cur.Success);
 
                 Log("", Skin.Cur.TextMuted);
-                Log("  IP        " + prof.Ip, Skin.Cur.TextPrimary);
+                Log("  IP        " + Core.MaskIp(prof.Ip), Skin.Cur.TextPrimary);
                 if (!string.IsNullOrEmpty(prof.Country))
                     Log("  位置      " + prof.Country + " " + prof.Region + " " + prof.City, Skin.Cur.TextSecondary);
                 Log("  属性      " + prof.Summary(), attrColor);
@@ -1140,7 +1142,7 @@ namespace ClashSwitch
                 {
                     var saColor = sa.Level() >= 2 ? Skin.Cur.Danger
                         : (sa.Level() == 1 ? Skin.Cur.Warning : Skin.Cur.Success);
-                    Log("  来源      Scamalytics  " + sa.Ip, Skin.Cur.TextPrimary);
+                    Log("  来源      Scamalytics  " + Core.MaskIp(sa.Ip), Skin.Cur.TextPrimary);
                     Log("  欺诈分    " + sa.Score + "/100  " + sa.RiskText(), saColor);
                     Log("  机房代理  " + sa.ProxyText(), saColor);
                     if (!string.IsNullOrEmpty(sa.Asn))
