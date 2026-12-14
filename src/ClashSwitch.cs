@@ -788,7 +788,7 @@ namespace ClashSwitch
                     var cc = ExtractCountry(obj);
                     var tz = ExtractTz(obj);
 
-                    if (string.IsNullOrEmpty(ipGot)) { errs.Add(src.Name + ": 无 IP"); return; }
+                    if (!IsExitAddress(ipGot)) { errs.Add(src.Name + ": 无有效出口 IP"); return; }
                     if (string.IsNullOrEmpty(cc) && string.IsNullOrEmpty(tz))
                     {
                         errs.Add(src.Name + ": 无地理字段");
@@ -874,6 +874,37 @@ namespace ClashSwitch
             return s;
         }
 
+        /// <summary>
+        /// 这个字符串能不能当「出口地址」用。
+        ///
+        /// 为什么不能只判 IsNullOrEmpty：
+        ///   · 手动指定国家后，Ok=true 但 Ip 是空的
+        ///   · 探测失败时可能拿到 127.0.0.1 / 0.0.0.0 / 169.254.x.x 这类占位值
+        ///   · 局域网环境下会拿到 192.168.x.x —— 那不是出口
+        /// 这些值拿去查风险画像，查的是错的东西，还会给出误导性的结论。
+        /// </summary>
+        internal static bool IsExitAddress(string ip)
+        {
+            if (string.IsNullOrEmpty(ip)) return false;
+            IPAddress addr;
+            if (!Util.IsIp(ip) || !IPAddress.TryParse(ip, out addr)) return false;
+            if (IPAddress.IsLoopback(addr)) return false;
+            if (addr.Equals(IPAddress.Any) || addr.Equals(IPAddress.IPv6Any)) return false;
+            if (addr.IsIPv6LinkLocal || addr.IsIPv6Multicast) return false;
+            if (IpRisk.IsPrivateAddress(ip)) return false;
+            return true;
+        }
+
+        /// <summary>
+        /// 拿一个可用于查询风险画像的出口地址。
+        /// 优先用手上已有的（省一次网络往返），不可用才重新探测。
+        /// </summary>
+        internal static string RiskAddress(ExitInfo exit)
+        {
+            if (exit != null && IsExitAddress(exit.Ip)) return exit.Ip;
+            return QueryIpOnly();
+        }
+
         // 只查 IP
         public static string QueryIpOnly(int budgetMs = 5500)
         {
@@ -894,11 +925,11 @@ namespace ClashSwitch
                 try
                 {
                     var raw = HttpGet(url, Math.Min(5000, Math.Max(1500, budgetMs))).Trim();
-                    // 用 Util.IsIp 而不是只匹配 IPv4 ——
-                    // 纯 IPv6 环境下（比如只有 Teredo / 原生 v6），
-                    // 原来的 IPv4-only 正则会永远返回 null，
-                    // 导致「取不到出口 IP」的假故障。
-                    if (Util.IsIp(raw))
+                    // 用 IsExitAddress 而不是 Util.IsIp ——
+                    // 纯 IPv6 环境下（Teredo / 原生 v6）要能認 v6 地址，
+                    // 但同时要排掉回环和私网：某些接口在代理异常时会返回
+                    // 127.0.0.1 或 192.168.x.x，那些不是出口。
+                    if (IsExitAddress(raw))
                         Interlocked.CompareExchange(ref hit[0], raw, null);
                 }
                 catch { }
@@ -3102,6 +3133,16 @@ namespace ClashSwitch
                     if (string.IsNullOrEmpty(targetIp))
                     {
                         Console.WriteLine("取不到 IP");
+                        Environment.ExitCode = 1;
+                        return;
+                    }
+                    // 手动传进来的地址也要过同一套校验。
+                    // 127.0.0.1 / 192.168.x.x / 0.0.0.0 这些拿去查风险画像，
+                    // 查的是错的东西，还会给出「住宅 IP，低风险」这种误导性结论。
+                    if (!Core.IsExitAddress(targetIp))
+                    {
+                        Console.WriteLine("  " + targetIp + " 不是可用的出口地址（回环 / 私网 / 未指定 / 链路本地）");
+                        Console.WriteLine("  查自己的出口不要带参数：ClashSwitch.exe --ip-risk");
                         Environment.ExitCode = 1;
                         return;
                     }
