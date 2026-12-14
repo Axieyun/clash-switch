@@ -185,8 +185,19 @@ foreach ($arg in @('--version', '--lang-status', '--ip-risk 1.1.1.1')) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
     $psi.Arguments = $arg
-    $psi.UseShellExecute = $true
+    # 必须 UseShellExecute = $false。
+    # 原来写 $true：ShellExecute 走系统外壳，Process.Start 返回的是**外壳进程**
+    # 而不是被启动的程序，WaitForExit 永远等不到。实测 $true 时 5 秒超时返回
+    # False，$false 时 0.08 秒就 exit=0 —— 真实 CLI 全被误报成「超时 90 秒」，
+    # 把人往程序 bug 上引。
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
     $p = [System.Diagnostics.Process]::Start($psi)
+    # 先异步读走输出：否则子进程写满管道会阻塞，和 WaitForExit 互相等死
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit(90000)) { bad = $true; $p.Kill(); Bad "$arg 超时 90 秒" }
     elseif ($p.ExitCode -eq 0) { Ok "$arg  exit=0" }
     else { Bad "$arg  exit=$($p.ExitCode)" }
