@@ -77,6 +77,8 @@ try {
     foreach($size in @($initial,[Drawing.Size]::new(900,620),[Drawing.Size]::new(1010,720),[Drawing.Size]::new(1500,1024),$initial)){
         $ui.Size=$size
         [Windows.Forms.Application]::DoEvents()
+        $upper.PerformLayout()
+        [Windows.Forms.Application]::DoEvents()
         foreach($admin in $true,$false){
             $elevate.Visible=!$admin
             [Windows.Forms.Application]::DoEvents()
@@ -84,7 +86,9 @@ try {
             $ok=$right-$button.Right -eq 8 -and $footer.Bottom -le $bar.Top -and $button.Bottom -lt $footer.Height -and $log.Bottom -lt $button.Top -and $upper.Bottom -lt $footer.Top
             Assert-Condition $ok "footer $size elevated=$admin"
         }
-        Assert-Condition ($upper.VerticalScroll.Visible -eq ($upper.Height -lt 536) -and $action.Width -le $upper.ClientSize.Width -and (Get-Widget _btnV6Off).Bottom -lt $action.Height) "upper panels $size"
+        # AutoScrollPosition is negative when scrolled; recover the content bottom.
+        $contentBottom=$action.Bottom-$upper.AutoScrollPosition.Y
+        Assert-Condition ($upper.VerticalScroll.Visible -eq ($contentBottom -gt $upper.ClientSize.Height) -and $action.Width -le $upper.ClientSize.Width -and (Get-Widget _btnV6Off).Bottom -lt $action.Height) "upper panels $size"
     }
     $elevate.Visible=$false
     if($Live){
