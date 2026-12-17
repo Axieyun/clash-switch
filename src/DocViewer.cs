@@ -20,37 +20,35 @@ namespace ClashSwitch
     {
         public static void Show(Form owner, string title, string content, string suggestedFileName)
         {
+            var wa = Screen.FromControl(owner).WorkingArea;
+            int dpi = Native.WindowDpi(owner);
+            Func<int,int> px = n => (int)Math.Round(n * dpi / 96.0);
             var dlg = new Form
             {
                 Text = title,
                 StartPosition = FormStartPosition.CenterParent,
+                AutoScaleMode = AutoScaleMode.None,
                 BackColor = Skin.Cur.Bg0,
                 ForeColor = Skin.Cur.TextPrimary,
-                Font = Fonts.Body,
+                Font = owner.Font,
                 ShowInTaskbar = false,
                 MaximizeBox = true,
-                MinimumSize = new Size(560, 400),
+                MinimumSize = new Size(Math.Min(px(560), wa.Width), Math.Min(px(400), wa.Height)),
+                Size = new Size(Math.Min(px(880), wa.Width - px(32)), Math.Min(px(760), wa.Height - px(40))),
             };
-
-            // 按屏幕可用区域收敛尺寸，不要写死
-            var wa = Screen.PrimaryScreen.WorkingArea;
-            dlg.Size = new Size(
-                Math.Min(880, wa.Width - 80),
-                Math.Min(760, wa.Height - 80));
-
-            int pad = 12;
-            int btnH = 28;
+            int pad = px(12), btnH = px(28);
+            var mono = new Font(Fonts.Mono.FontFamily, 9f * dpi / 72f, GraphicsUnit.Pixel);
 
             var box = new RichTextBox
             {
                 Text = content,
                 Location = new Point(pad, pad),
                 Size = new Size(dlg.ClientSize.Width - pad * 2,
-                                dlg.ClientSize.Height - pad * 2 - btnH - 8),
+                                dlg.ClientSize.Height - pad * 2 - btnH - px(8)),
                 Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
                 BackColor = Skin.Cur.Bg1,
                 ForeColor = Skin.Cur.TextPrimary,
-                Font = Fonts.Mono,
+                Font = mono,
                 ReadOnly = true,
                 BorderStyle = BorderStyle.None,
                 ScrollBars = RichTextBoxScrollBars.Vertical,
@@ -60,11 +58,11 @@ namespace ClashSwitch
 
             int by = dlg.ClientSize.Height - btnH - pad;
 
-            var btnClose = UI.Button("关闭", dlg.ClientSize.Width - pad - 88, by, 88, btnH);
+            var btnClose = UI.Button("关闭", dlg.ClientSize.Width - pad - px(88), by, px(88), btnH);
             btnClose.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             btnClose.Click += (s, e) => dlg.Close();
 
-            var btnCopy = UI.Button("复制全文", dlg.ClientSize.Width - pad - 88 - 104, by, 96, btnH);
+            var btnCopy = UI.Button("复制全文", dlg.ClientSize.Width - pad - px(192), by, px(96), btnH);
             btnCopy.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             btnCopy.Click += (s, e) =>
             {
@@ -73,7 +71,7 @@ namespace ClashSwitch
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
             };
 
-            var btnSave = UI.Button("另存为", dlg.ClientSize.Width - pad - 88 - 104 - 104, by, 96, btnH);
+            var btnSave = UI.Button("另存为", dlg.ClientSize.Width - pad - px(296), by, px(96), btnH);
             btnSave.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             btnSave.Click += (s, e) => SaveAs(dlg, title, content, suggestedFileName);
 
@@ -82,7 +80,9 @@ namespace ClashSwitch
             dlg.Controls.Add(btnSave);
             dlg.Controls.Add(btnClose);
 
-            dlg.ShowDialog(owner);
+            btnClose.Font = btnCopy.Font = btnSave.Font = owner.Font;
+            using (mono)
+            using (dlg) dlg.ShowDialog(owner);
         }
 
         static bool CopyToClipboard(string text)
